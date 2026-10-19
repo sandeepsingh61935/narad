@@ -112,6 +112,7 @@ Order: raw transcript → voice commands → dictionary/replacements → transla
 | FR-TXT-10 | Speech Repair Pruner: Detects conversational false-starts ("no wait", "actually no") and prunes abandoned constituent phrases in Clean and Code modes (off in Plain dictation per FR-TXT-7). | 2 |
 | FR-TXT-11 | Homophone Collocation Resolver: Resolves homophone collisions (their/there/they're, cache/cash) via Part-of-Speech bigrams. | 2 |
 | FR-TXT-12 | Punctuation Precedence: Spoken punctuation commands atomically supersede and replace prior prosodic marks (ADR-0009). | 2 |
+| FR-TXT-13 | Interrogative Prosody Guard: Rising pitch only maps to a question mark if verified by an interrogative lexical trigger or explicit spoken command, with silence $\ge 500\text{ ms}$; non-interrogative rises fall back to continuation clauses (ADR-0010). | 2 |
 | FR-VOC-3 | Auto-learning dictionary: semantic diff-match-patch detects post-insertion user edits and learns corrections into the local SQLite dictionary. | 2 |
 
 Built-in modes (editable, user can add more):
@@ -139,7 +140,9 @@ Built-in modes (editable, user can add more):
 | FR-INS-7 | Primary streaming method: Native IBus Input Method Engine (`org.freedesktop.IBus.Engine`) shows underlined pre-edit tokens directly at the blinking cursor in real time; commits atomically on silence pause or hotkey release. | 1 |
 | FR-INS-8 | Surrounding-text context via IBus `SetSurroundingText` dynamically determines capitalization, sentence boundaries, and word spacing without overwriting existing text. | 1 |
 | FR-INS-9 | Dual-Buffer IME Keystroke Arbitration: Physical typing during active pre-edit commits pre-edit text atomically and passes the key through without session termination; physical Backspace triggers Word-Level Rewind on active pre-edit (ADR-0007). | 1 |
-| FR-INS-10 | Syntactic Pre-edit Soft Ceiling: Auto-commits completed sentences when uncommitted pre-edit exceeds 20 words during continuous speech (ADR-0009). | 1 |
+| FR-INS-10 | Syntactic Pre-edit Soft Ceiling: Auto-commits completed sentences when uncommitted pre-edit exceeds 20 words during continuous speech without resetting the streaming ASR decoder mid-utterance (ADR-0009, ADR-0010). | 1 |
+| FR-INS-11 | Standard Dictation Transient Pre-edit & Offline Model Pass: In standard dictation, streaming recognition renders transient visual pre-edit only; final insertion is performed by the configured high-accuracy offline engine upon session stop (ADR-0010). | 1 |
+| FR-INS-12 | Multi-Clause Spacing & Safe Clipboard Restoration: Clausal commits enforce leading single-space normalization between adjacent chunks; clipboard restore after synthetic paste uses a safe asynchronous window ($\ge 600\text{ ms}$) (ADR-0010). | 1 |
 
 ### 4.7 Dashboard and history
 

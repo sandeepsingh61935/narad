@@ -65,7 +65,7 @@ Final text injected permanently into the document buffer or target widget.
 _Avoid_: Inserted text, finalized buffer
 
 **Acoustic Prosody**:
-Vocal pitch intonation ($F_0$) and energy decay dynamics extracted from raw audio to infer clause boundaries and punctuation.
+Vocal pitch intonation ($F_0$) and energy decay dynamics extracted from raw audio to infer clause boundaries and punctuation. Question marks require an interrogative lexical trigger alongside rising pitch and extended pause.
 _Avoid_: Audio features, voice tone, inflection
 
 **Syntactic Lookaround**:
@@ -89,8 +89,16 @@ Automatic intermediate commit of a completed sentence or clause triggered by a n
 _Avoid_: Auto-pause, silence stop
 
 **Pre-edit Ceiling**:
-A threshold (soft ceiling of ~20 words / 120 characters) at which completed sentences are committed at terminal punctuation ('.' or '?') while retaining subsequent clauses to prevent UI rendering degradation and horizontal scroll jitter during continuous speech.
-_Avoid_: Buffer limit, max preedit
+A threshold (soft ceiling of ~20 words / 120 characters) at which completed sentences are committed at verified terminal punctuation ('.' or '?') while retaining subsequent clauses to prevent UI rendering degradation and horizontal scroll jitter during continuous speech. Display pruning never resets the underlying streaming ASR decoder mid-utterance.
+_Avoid_: Buffer limit, max preedit, decoder reset boundary
+
+**Transient Pre-edit**:
+The temporary, uncommitted visual draft rendered with an underline at the cursor (or in the floating HUD) during active speech. In standard dictation, it provides real-time visual feedback without issuing permanent clipboard paste chords until utterance completion.
+_Avoid_: Draft text, temporary paste, uncommitted payload
+
+**Clipboard Restoration Safety Window**:
+The asynchronous dwell time ($\ge 600\text{ ms}$) between sending a synthetic desktop paste chord and restoring the user's prior clipboard, ensuring the focused application has finished reading the Wayland data offer.
+_Avoid_: Paste delay, restore sleep, clipboard timeout
 
 **Punctuation Precedence**:
 The deterministic rule whereby an explicit spoken punctuation command atomically supersedes and overwrites any prior tentatively placed prosodic mark on the preceding token.

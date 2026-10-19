@@ -728,7 +728,33 @@ pub fn pop_trailing_punctuation(s: &mut String) {
     }
 }
 
-/// Format streaming punctuation with an optional prosodic punctuation action (ADR-0004).
+/// Helper to determine if the active clause or sentence has an interrogative structure (ADR-0010).
+pub fn is_interrogative_clause(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("question mark") {
+        return true;
+    }
+    let clause = match lower.rfind(|c| c == '.' || c == '!' || c == '?') {
+        Some(pos) => lower[pos + 1..].trim(),
+        None => lower.trim(),
+    };
+    let first_word = match clause.split_whitespace().next() {
+        Some(w) => w.trim_matches(|c: char| !c.is_alphabetic()),
+        None => return false,
+    };
+    const INTERROGATIVE_STARTS: &[&str] = &[
+        "who", "whom", "whose", "what", "which", "where", "when", "why", "how",
+        "is", "are", "am", "was", "were",
+        "can", "could", "would", "should", "will", "shall", "may", "might", "must",
+        "do", "does", "did",
+        "have", "has", "had",
+        "isn't", "aren't", "wasn't", "weren't", "can't", "couldn't", "wouldn't", "shouldn't",
+        "won't", "don't", "doesn't", "didn't", "haven't", "hasn't", "hadn't",
+    ];
+    INTERROGATIVE_STARTS.contains(&first_word)
+}
+
+/// Format streaming punctuation with an optional prosodic punctuation action (ADR-0004, ADR-0010).
 ///
 /// If `text` contains spoken punctuation commands (e.g. "period", "comma"), they atomically
 /// supersede any prosodic mark.
@@ -739,7 +765,13 @@ pub fn format_streaming_punctuation_with_prosody(
     let mut formatted = format_streaming_punctuation(text);
     if let Some(act) = prosodic_action {
         if !formatted.ends_with(|c| c == '.' || c == '?' || c == '!' || c == ',') {
-            formatted.push(act.mark);
+            if act.mark == '?' && !is_interrogative_clause(&formatted) {
+                // Non-interrogative clause with rising pitch: do not emit false question mark.
+                // Fall back to continuation comma (FR-TXT-13, ADR-0010).
+                formatted.push(',');
+            } else {
+                formatted.push(act.mark);
+            }
         }
     }
     formatted
@@ -1979,6 +2011,45 @@ mod tests {
         assert!(trigger.feed_event(ProsodicEvent::Silence(Duration::from_millis(500))).is_none());
         trigger.feed_event(ProsodicEvent::LevelContinuation);
         assert!(trigger.feed_event(ProsodicEvent::Silence(Duration::from_millis(200))).is_none());
+    }
+
+    #[test]
+    fn interrogative_lexical_guard_and_prosody() {
+        assert!(is_interrogative_clause("why did you leave"));
+        assert!(is_interrogative_clause("How is the weather"));
+        assert!(is_interrogative_clause("Can you hear me"));
+        assert!(is_interrogative_clause("Is it ready"));
+        assert!(is_interrogative_clause("Hello there. Who is this"));
+        assert!(is_interrogative_clause("some text question mark"));
+
+        // Declarative clauses must NOT be classified as interrogative
+        assert!(!is_interrogative_clause("views that it"));
+        assert!(!is_interrogative_clause("it has dest"));
+        assert!(!is_interrogative_clause("unhappily law is by no means confined to its own sphere"));
+        assert!(!is_interrogative_clause("nor is it merely in some ambiguous views"));
+
+        // format_streaming_punctuation_with_prosody guards question marks
+        let q_action = ProsodicPunctuationAction::question_mark();
+
+        // Declarative text with rising pitch gets a continuation comma instead of '?'
+        assert_eq!(
+            format_streaming_punctuation_with_prosody("views that it", Some(q_action)),
+            "views that it,"
+        );
+        assert_eq!(
+            format_streaming_punctuation_with_prosody("it has destroyed", Some(q_action)),
+            "it has destroyed,"
+        );
+
+        // Truly interrogative text correctly receives '?'
+        assert_eq!(
+            format_streaming_punctuation_with_prosody("why did that happen", Some(q_action)),
+            "why did that happen?"
+        );
+        assert_eq!(
+            format_streaming_punctuation_with_prosody("can you see this", Some(q_action)),
+            "can you see this?"
+        );
     }
 
     #[test]

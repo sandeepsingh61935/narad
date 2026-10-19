@@ -754,8 +754,8 @@ pub async fn insert_text(text: &str, terminal: bool) -> InsertOutcome {
             if let Ok(mut lock) = LAST_INSERTED_TEXT.write() {
                 *lock = Some(text.to_string());
             }
-            // Let the focused app finish reading our selection before restore.
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Let the focused app finish reading our selection before restore (ADR-0010).
+            tokio::time::sleep(Duration::from_millis(600)).await;
             match &prior {
                 Some(prev) => match restore_clipboard_text(prev) {
                     Ok(()) => warn!("clipboard restore ok"),

@@ -74,7 +74,7 @@ A robust, multi-layer stabilization of the streaming dictation, prosody, and ins
 ## Implementation Decisions
 
 ### 1. Syntactic & Lexical Guard on Prosodic Question Marks
-- In the prosody processing module, adjust the pause threshold for rising pitch detection from $250\text{ ms}$ to a minimum of $500\text{ ms}$.
+- In the prosody processing module, retain the acoustic silence floor of $250\text{ ms}$ for detecting rising pitch intonation.
 - Introduce an interrogative lexical filter. A rising pitch contour will only yield a question mark (`?`) if the clause begins with a recognized interrogative token (*who, what, when, where, why, how, can, could, would, should, is, are, am, do, does, did, will, have, has*), or if an explicit spoken punctuation command was vocalized.
 - Non-interrogative clauses with rising or level intonation will map to a continuation comma (`,`) if pause duration warrants, or remain unpunctuated.
 
@@ -116,7 +116,7 @@ A robust, multi-layer stabilization of the streaming dictation, prosody, and ins
 1. **Prosodic Punctuation & Lexical Guard**:
    - Verify declarative sentences with rising pitch do not receive question marks.
    - Verify interrogative sentences starting with question words correctly receive question marks.
-   - Verify pauses $< 500\text{ ms}$ do not emit question marks.
+   - Verify pauses $< 250\text{ ms}$ do not emit question marks.
 2. **Streaming Pipeline & Soft Ceiling**:
    - Verify streaming recognizer maintains continuity and does not reset decoder when reaching 20 words.
    - Verify speech across the 20-word boundary preserves words without syllable truncation.

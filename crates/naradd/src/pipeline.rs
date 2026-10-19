@@ -403,21 +403,32 @@ impl PipelineHandle {
             .map(|st| st.utterance_mode.clone())
             .unwrap_or_else(|| "plain".into());
         let cleanup_res = self.accepted_transcript(clause_raw, &mode)?;
-        let text_to_commit = cleanup_res.text;
-        if text_to_commit.is_empty() {
+        let raw_clean = cleanup_res.text.trim().to_string();
+        if raw_clean.is_empty() {
             return None;
         }
-        let committed = if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-            ibus.commit_text(&text_to_commit)
+        let has_prior = self
+            .inner
+            .state
+            .lock()
+            .map(|st| !st.clausal_commits.is_empty())
+            .unwrap_or(false);
+        let for_insert = if has_prior {
+            format!(" {raw_clean}")
         } else {
-            text_to_commit.clone()
+            raw_clean.clone()
+        };
+        let committed = if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            ibus.commit_text(&for_insert)
+        } else {
+            for_insert.clone()
         };
         let terminal = self.focused_is_terminal();
         insert::insert_text(&committed, terminal).await;
         if let Ok(mut st) = self.inner.state.lock() {
-            st.clausal_commits.push(committed.clone());
+            st.clausal_commits.push(raw_clean.clone());
         }
-        Some(committed)
+        Some(raw_clean)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -1023,13 +1034,14 @@ impl PipelineHandle {
 
                 // Syntactic Pre-edit Soft Ceiling: when uncommitted pre-edit exceeds 20 words,
                 // check for terminal punctuation ('.' or '?') and commit the completed sentence,
-                // retaining subsequent clauses (ADR-0009).
+                // retaining subsequent clauses without destroying decoder context (ADR-0009, ADR-0010).
                 let mut sentence_split = None;
                 if word_count >= 20 {
                     if let Some(pos) = current_hypothesis.rfind(|c| c == '.' || c == '?') {
                         let completed = current_hypothesis[..=pos].trim().to_string();
                         let subsequent = current_hypothesis[pos + 1..].trim().to_string();
-                        if !completed.is_empty() {
+                        // Only commit if subsequent speech exists or silence confirms end of sentence
+                        if !completed.is_empty() && (!subsequent.is_empty() || silence_dur >= Duration::from_millis(1500)) {
                             sentence_split = Some((completed, subsequent));
                         }
                     }
@@ -1037,13 +1049,9 @@ impl PipelineHandle {
 
                 if let Some((completed, subsequent)) = sentence_split {
                     handle.commit_clause(&completed).await;
+                    // Pre-edit buffer pruning is non-destructive: DO NOT reset the underlying streaming ASR decoder!
+                    // Resetting stream here destroys acoustic lookahead and context (ADR-0010).
                     if subsequent.is_empty() {
-                        let asr_guard = handle.inner.online_asr.lock().ok();
-                        if let Some(ref g) = asr_guard {
-                            if let Some(ref engine) = **g {
-                                stream.reset(engine.recognizer());
-                            }
-                        }
                         prosody_tracker.reset();
                         current_hypothesis.clear();
                         last_partial.clear();
@@ -1188,7 +1196,6 @@ impl PipelineHandle {
         // Off: same 16 kHz buffer, no denoise pass (FR-AUD-5).
         let samples_16k = denoise::apply(samples_16k, self.inner.config.audio.noise_suppression);
 
-        let model_id = self.inner.config.models.asr_english.clone();
         let retained_samples = self
             .inner
             .config
@@ -1206,11 +1213,18 @@ impl PipelineHandle {
             } else {
                 "dictation"
             };
+            let online_model_id = self
+                .inner
+                .online_asr
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                .unwrap_or_else(|| crate::asr::DEFAULT_ONLINE_ASR_ID.to_string());
             let history_id = self.record_entry(
                 kind,
                 duration_ms,
                 mode.clone(),
-                model_id,
+                online_model_id,
                 aggregated_text.clone(),
                 aggregated_text.clone(),
                 false,
@@ -3515,11 +3529,11 @@ mod tests {
             );
             assert_eq!(
                 pipe.ibus_engine_state().committed_buffer,
-                vec!["First clause.", "Second clause."]
+                vec!["First clause.", " Second clause."]
             );
             assert_eq!(
                 pasted.lock().expect("pasted").as_slice(),
-                ["First clause.", "Second clause."]
+                ["First clause.", " Second clause."]
             );
 
             // 6. Finish session via begin_stop
@@ -3533,11 +3547,12 @@ mod tests {
                 .expect("entry");
             assert_eq!(entry.final_text, "First clause. Second clause.");
             assert_eq!(entry.kind, "dictation");
+            assert_eq!(entry.asr_model, crate::asr::DEFAULT_ONLINE_ASR_ID);
 
             // Verify no duplicate insertions took place in insert::insert_text
             assert_eq!(
                 pasted.lock().expect("pasted").as_slice(),
-                ["First clause.", "Second clause."],
+                ["First clause.", " Second clause."],
                 "begin_stop must not re-insert already committed clauses"
             );
         })
@@ -3741,6 +3756,43 @@ mod tests {
             .accepted_transcript(raw, "clean")
             .expect("transcript");
         assert_eq!(res.text, "They're going to put their bags over there.");
+    }
+
+    #[tokio::test]
+    async fn syntactic_soft_ceiling_preserves_decoder_and_spacing_in_editor() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            pipe.spawn_listen(None, ListenTrigger::Open);
+            for _ in 0..50 {
+                if pipe.is_listening() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(pipe.is_listening());
+
+            let c1 = pipe.commit_clause("First clause of text.").await;
+            assert_eq!(c1.as_deref(), Some("First clause of text."));
+
+            let c2 = pipe.commit_clause("Second clause follows.").await;
+            assert_eq!(c2.as_deref(), Some("Second clause follows."));
+
+            assert_eq!(
+                pasted.lock().expect("pasted").as_slice(),
+                ["First clause of text.", " Second clause follows."]
+            );
+
+            pipe.begin_stop().await.expect("begin_stop");
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert_eq!(entry.final_text, "First clause of text. Second clause follows.");
+            assert_eq!(entry.asr_model, crate::asr::DEFAULT_ONLINE_ASR_ID);
+        })
+        .await;
     }
 }
 

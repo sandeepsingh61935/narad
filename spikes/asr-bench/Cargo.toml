@@ -10,6 +10,10 @@ description = "Phase 0 throwaway spike: sherpa-onnx ASR latency harness"
 name = "spike-asr-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "poc-comparative-asr"
+path = "src/poc_comparative.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }

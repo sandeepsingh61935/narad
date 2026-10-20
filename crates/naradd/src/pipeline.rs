@@ -2804,6 +2804,24 @@ impl PipelineHandle {
             text.to_string()
         }
     }
+
+    /// Test/helper: mark the session LISTENING so pump/commit gates can run without capture.
+    pub fn force_listening_for_test(&self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.dbus_state = SessionState::LISTENING.to_string();
+            st.utterance_mode = "plain".to_string();
+            st.listen_started = Some(Instant::now());
+            st.cancel.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Test/helper: emit an IBus `UpdatePreeditText`-equivalent update on the engine.
+    pub fn update_preedit_for_test(&self, text: &str) {
+        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            let len = text.len() as u32;
+            ibus.update_preedit(text, len, true);
+        }
+    }
 }
 
 enum DwellEnd {

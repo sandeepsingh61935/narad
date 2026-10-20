@@ -6,17 +6,31 @@
 //!    commits without losing keystrokes or hanging the input loop.
 //! 2. Rapid hotkey cycling: 50 toggles in rapid succession to ensure no thread deadlocks,
 //!    resource leaks, or orphaned async tasks.
+//! 3. Acceptance (M2/M4): printable → commit+pass; Backspace → word rewind + session alive;
+//!    streaming pre-edit then ≥350ms pause → Tier-2 commit path (FR-INS-9 / FR-ASR-7).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use narad_core::store::HistoryStore;
+use naradd::asr::{DEFAULT_CLAUSAL_PAUSE_MS, STREAMING_CHUNK_MS};
 use naradd::config::NaradConfig;
 use naradd::ibus::{
     IbusEngineState, PhysicalKeyAction, KEYVAL_BACKSPACE, KEYVAL_ESCAPE, KEYVAL_RETURN,
 };
+use naradd::insert;
 use naradd::pipeline::PipelineHandle;
 use tempfile::tempdir;
+
+fn test_pipeline() -> (tempfile::TempDir, PipelineHandle) {
+    let tmp = tempdir().expect("tempdir");
+    let store = HistoryStore::open(tmp.path().join("collision.db")).expect("store");
+    let audio_dir = tmp.path().join("audio");
+    let mut cfg = NaradConfig::default();
+    cfg.audio.sounds_enabled = false;
+    let pipe = PipelineHandle::new(cfg, store, None, audio_dir);
+    (tmp, pipe)
+}
 
 /// Simulates a virtual widget experiencing physical keystroke injection during speech dictation.
 struct CollisionWidget {
@@ -307,4 +321,162 @@ async fn test_rapid_hotkey_cycling_50_toggles() {
             || st == narad_dbus::SessionState::ERROR,
         "Pipeline must not be permanently stuck processing, got state: {st}"
     );
+}
+
+/// Acceptance 1 (FR-INS-9): printable key during pre-edit commits pre-edit and passes the key
+/// through with no lost characters; session stays LISTENING.
+#[test]
+fn printable_key_during_preedit_commits_and_passes_key_no_lost_chars() {
+    let (_dir, pipe) = test_pipeline();
+    pipe.force_listening_for_test();
+    assert!(pipe.is_listening());
+
+    pipe.update_preedit_for_test("live draft clause");
+    assert!(pipe.ibus_engine_state().is_preedit_active());
+    assert_eq!(pipe.ibus_engine_state().preedit_text, "live draft clause");
+
+    let action = pipe.handle_physical_key(b'!' as u32, 0, 0);
+    assert_eq!(
+        action,
+        PhysicalKeyAction::CommittedPreeditAndPassThrough {
+            committed_text: "live draft clause".into()
+        }
+    );
+    assert!(
+        !pipe.ibus_engine_state().is_preedit_active(),
+        "pre-edit must clear after printable commit"
+    );
+    assert_eq!(pipe.clausal_commits(), vec!["live draft clause"]);
+    assert!(
+        pipe.is_listening(),
+        "printable arbitration must not end the session"
+    );
+}
+
+/// Acceptance 2 (FR-INS-9 / ADR-0002): Backspace during pre-edit rewinds one word; session alive.
+#[test]
+fn backspace_during_preedit_word_rewinds_and_keeps_session_alive() {
+    let (_dir, pipe) = test_pipeline();
+    pipe.force_listening_for_test();
+    assert!(pipe.is_listening());
+
+    pipe.update_preedit_for_test("hello world again");
+    assert!(pipe.ibus_engine_state().is_preedit_active());
+
+    let action = pipe.handle_physical_key(KEYVAL_BACKSPACE, 0, 0);
+    assert_eq!(
+        action,
+        PhysicalKeyAction::WordRewind {
+            remaining_preedit: "hello world".into()
+        }
+    );
+    assert_eq!(pipe.ibus_engine_state().preedit_text, "hello world");
+    assert!(
+        pipe.ibus_engine_state().is_preedit_active(),
+        "remaining pre-edit must stay visible after word rewind"
+    );
+    assert!(
+        pipe.clausal_commits().is_empty(),
+        "word rewind must not commit text"
+    );
+    assert!(
+        pipe.is_listening(),
+        "Backspace word rewind must keep the session alive"
+    );
+
+    // Second rewind still leaves the session LISTENING.
+    let action2 = pipe.handle_physical_key(KEYVAL_BACKSPACE, 0, 0);
+    assert_eq!(
+        action2,
+        PhysicalKeyAction::WordRewind {
+            remaining_preedit: "hello".into()
+        }
+    );
+    assert!(pipe.is_listening());
+}
+
+/// Acceptance 3 (FR-ASR-7): streaming chunks emit pre-edit; ≥350ms pause triggers Tier-2 commit.
+#[tokio::test]
+async fn streaming_chunks_emit_preedit_and_clausal_pause_commits_tier2() {
+    assert_eq!(STREAMING_CHUNK_MS, 40);
+    assert_eq!(DEFAULT_CLAUSAL_PAUSE_MS, 350);
+
+    let (_dir, pipe) = test_pipeline();
+    let pasted = Arc::new(Mutex::new(Vec::new()));
+
+    pipe.set_tier2_override(Arc::new(|samples: &[f32]| {
+        assert!(!samples.is_empty(), "Tier-2 must see clause PCM");
+        Ok(format!("tier2-commit-{}", samples.len()))
+    }));
+    pipe.force_listening_for_test();
+
+    insert::with_test_inserts(Arc::clone(&pasted), async {
+        // Simulate Tier-1 streaming chunks as successive UpdatePreeditText updates.
+        let chunks = ["he", "hello", "hello world", "hello world draft"];
+        for partial in chunks {
+            pipe.update_preedit_for_test(partial);
+            assert!(
+                pipe.ibus_engine_state().is_preedit_active(),
+                "each streaming chunk must keep pre-edit visible ({partial})"
+            );
+        }
+        let live = pipe.ibus_engine_state();
+        assert!(live.preedit_text.to_lowercase().contains("hello world draft"));
+        assert!(pipe.clausal_commits().is_empty());
+
+        let pcm = vec![0.15f32; 6400]; // 400ms @ 16 kHz
+        let tier1_hyp = "hello world draft";
+
+        // Below threshold: no commit, pre-edit retained, session alive.
+        assert!(
+            pipe.try_pump_clausal_tier2_commit(
+                Duration::from_millis(200),
+                &pcm,
+                pcm.len(),
+                tier1_hyp,
+            )
+            .await
+            .is_none(),
+            "<350ms pause must not commit"
+        );
+        assert_eq!(pipe.clause_start_sample(), 0);
+        assert!(pipe.clausal_commits().is_empty());
+        assert!(pipe.ibus_engine_state().is_preedit_active());
+        assert!(pipe.is_listening());
+
+        // ≥350ms: pump commit path fires with stubbed Tier-2 text.
+        let committed = pipe
+            .try_pump_clausal_tier2_commit(
+                Duration::from_millis(DEFAULT_CLAUSAL_PAUSE_MS),
+                &pcm,
+                pcm.len(),
+                tier1_hyp,
+            )
+            .await
+            .expect("≥350ms pause must commit via Tier-2 path");
+
+        assert!(
+            committed.starts_with("tier2-commit-"),
+            "final text must be Tier-2 stub, got {committed}"
+        );
+        assert!(
+            !committed.to_lowercase().contains("hello world draft"),
+            "must not finalize Tier-1 hypothesis as commit text"
+        );
+        assert_eq!(pipe.clause_start_sample(), pcm.len());
+        assert_eq!(pipe.clausal_commits(), vec![committed.clone()]);
+        assert!(
+            !pipe.ibus_engine_state().is_preedit_active(),
+            "successful clausal commit hides pre-edit"
+        );
+        assert!(
+            pipe.is_listening(),
+            "clausal pause commit must keep session in LISTENING"
+        );
+        assert_eq!(
+            pasted.lock().expect("pasted").as_slice(),
+            [committed.as_str()]
+        );
+    })
+    .await;
 }

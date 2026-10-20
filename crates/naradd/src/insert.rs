@@ -485,8 +485,8 @@ fn restore_clipboard_text(text: &str) -> Result<()> {
     copy_via_wl_copy(text)
 }
 
-// Per-task paste record so parallel tests do not share one portal stand-in.
-#[cfg(test)]
+// Per-task paste record so parallel/integration tests do not share one portal stand-in.
+// Always compiled: production never scopes these; try_with falls through to the portal.
 tokio::task_local! {
     static TEST_INSERT_LOG: std::sync::Arc<std::sync::Mutex<Vec<String>>>;
     static TEST_INSERT_TERMINAL: std::sync::Arc<std::sync::Mutex<Vec<bool>>>;
@@ -501,8 +501,10 @@ thread_local! {
 }
 
 /// Record paste text for `fut` and skip the portal.
-#[cfg(test)]
-pub(crate) async fn with_test_inserts<T>(
+///
+/// Available outside `cfg(test)` so integration tests can exercise commit paths
+/// without talking to the desktop portal.
+pub async fn with_test_inserts<T>(
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fut: impl std::future::Future<Output = T>,
 ) -> T {
@@ -679,7 +681,7 @@ pub(crate) fn paste_hint(terminal: bool) -> &'static str {
 ///
 /// `terminal` selects Ctrl+Shift+V for GNOME Terminal, Console, and Ptyxis, otherwise Ctrl+V.
 pub async fn insert_text(text: &str, terminal: bool) -> InsertOutcome {
-    #[cfg(test)]
+    // Integration + unit tests scope TEST_INSERT_LOG via `with_test_inserts`.
     if let Ok(log) = TEST_INSERT_LOG.try_with(|log| log.clone()) {
         log.lock().expect("test insert entries").push(text.to_string());
         let _ = TEST_INSERT_TERMINAL.try_with(|flags| {

@@ -1,44 +1,60 @@
-/* Narad — Libadwaita Floating HUD for GNOME Shell.
- * Palette: Libadwaita warm-charcoal and Adwaita Blue.
- *   --bg: #252423
- *   --surface: #2d2c2b
+/* Narad — Libadwaita Dark Minimalist Floating HUD for GNOME Shell.
+ * Libadwaita Dark Design Tokens:
+ *   --bg: rgba(30, 30, 30, 0.95)
+ *   --border: 1px solid rgba(255, 255, 255, 0.08) /* Libadwaita border #4c4a48 */
+ *   --surface: rgba(45, 44, 43, 0.98) /* Libadwaita surface #2d2c2b */
  *   --raised: #383635
- *   --border: #4c4a48
  *   --fg: #f0eeeb
  *   --muted: #b4b1ad
- *   --accent: #3584e4 (hover: #1c71d8, focus: #78aeed)
- *   --ok: #57ab5a
+ *   --accent: #3584e4 (Adwaita Blue, hover: #1c71d8, focus: #78aeed)
+ *   --ok: #57ab5a (Inserted / Copied)
  *   --warn: #e3b341
- *   --danger: #e01b24
+ *   --danger: #e01b24 (Error)
+ *   --hud-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 2px 6px 0 rgba(0, 0, 0, 0.35)
  */
 
-/* HUD root row / pill geometry */
+/* HUD root row / capsule geometry */
 .narad-hud {
     height: 36px;
-    padding: 0 12px;
-    border-radius: 9999px;
-    background-color: #252423;
-    border: 1px solid #4c4a48;
+    width: 140px;
+    min-width: 140px;
+    max-width: 140px;
+    padding: 0 10px;
+    border-radius: 18px;
+    background-color: rgba(30, 30, 30, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 2px 6px 0 rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(16px);
     color: #f0eeeb;
     spacing: 8px;
+    transition-duration: 200ms;
 }
 
 .narad-hud.is-idle {
     width: 28px;
+    min-width: 28px;
+    max-width: 28px;
     height: 28px;
     padding: 0;
-    border-radius: 9999px;
-    background-color: #2d2c2b;
-    border: 1px solid #4c4a48;
+    border-radius: 14px;
+    background-color: rgba(30, 30, 30, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.40);
 }
 
 /* Anchor dot (idle / compact target) */
 .narad-hud-anchor {
     width: 28px;
     height: 28px;
-    border-radius: 9999px;
-    background-color: #2d2c2b;
-    border: 1px solid #4c4a48;
+    border-radius: 14px;
+    background-color: rgba(30, 30, 30, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    transition-duration: 150ms;
+}
+
+.narad-hud .narad-hud-anchor {
+    border: none;
+    background-color: transparent;
 }
 
 .narad-hud-anchor:hover,
@@ -46,14 +62,15 @@
 .narad-hud.is-idle:hover,
 .narad-hud.is-idle:focus {
     background-color: #383635;
-    border-color: #3584e4;
+    border-color: rgba(53, 132, 228, 0.65);
 }
 
 .narad-hud-anchor-core {
     width: 8px;
     height: 8px;
-    border-radius: 9999px;
+    border-radius: 4px;
     background-color: #b4b1ad;
+    transition-duration: 150ms;
 }
 
 .narad-hud-anchor:hover .narad-hud-anchor-core,
@@ -63,126 +80,14 @@
     background-color: #3584e4;
 }
 
-/* Listening state (Adwaita Blue #3584e4) */
-.narad-hud-anchor-listening {
-    background-color: #3584e4;
-    border-color: #1c71d8;
-}
-
-.narad-hud-anchor-listening .narad-hud-anchor-core {
-    width: 14px;
-    height: 14px;
-    background-color: transparent;
-}
-
-.narad-hud-anchor-listening StIcon {
-    icon-size: 14px;
-    color: #ffffff;
-}
-
-.narad-hud.is-listening,
-.narad-hud-pill-listening {
-    border-color: rgba(53, 132, 228, 0.65);
-}
-
-/* Processing / transcribing state */
-.narad-hud-anchor-processing {
-    background-color: rgba(53, 132, 228, 0.20);
-    border-color: #3584e4;
-}
-
-.narad-hud-anchor-processing .narad-hud-anchor-core {
-    width: 10px;
-    height: 10px;
-    background-color: #3584e4;
-}
-
-.narad-hud-anchor-processing StIcon,
-.narad-hud-anchor-processing .spinner {
-    icon-size: 14px;
-    color: #f0eeeb;
-}
-
-.narad-hud.is-processing,
-.narad-hud-pill-processing {
-    border-color: #4c4a48;
-}
-
-/* Copied / inserted / result state (Ok green #57ab5a) */
-.narad-hud-anchor-copied {
-    background-color: rgba(87, 171, 90, 0.20);
-    border-color: #57ab5a;
-}
-
-.narad-hud-anchor-copied StLabel,
-.narad-hud-anchor-copied .ok-icon,
-.ok-icon {
-    color: #57ab5a;
-    font-weight: 700;
-    font-size: 13px;
-}
-
-.narad-hud.is-result,
-.narad-hud-pill-copied {
-    border-color: rgba(87, 171, 90, 0.50);
-}
-
-/* Cancelled state */
-.narad-hud-anchor-cancelled {
-    background-color: rgba(180, 177, 173, 0.18);
-    border-color: #4c4a48;
-}
-
-.narad-hud-anchor-cancelled StLabel {
-    color: #b4b1ad;
-    font-weight: 700;
-    font-size: 11px;
-}
-
-.narad-hud.is-cancelled,
-.narad-hud-pill-cancelled {
-    border-color: #4c4a48;
-}
-
-/* Error state (Danger red #e01b24) */
-.narad-hud-anchor-error {
-    background-color: rgba(224, 27, 36, 0.20);
-    border-color: #e01b24;
-}
-
-.narad-hud-anchor-error StIcon {
-    icon-size: 14px;
-    color: #e01b24;
-}
-
-.narad-hud.is-error,
-.narad-hud-pill-error {
-    border-color: rgba(224, 27, 36, 0.50);
-}
-
-/* History paused — icon + label (FR-HIS-7) */
-.narad-hud-anchor-paused {
-    background-color: rgba(180, 177, 173, 0.18);
-    border-color: #4c4a48;
-}
-
-.narad-hud-anchor-paused StIcon {
-    icon-size: 12px;
-    color: #f0eeeb;
-}
-
-.narad-hud-pill-paused {
-    border-color: #4c4a48;
-}
-
-/* Companion pill */
+/* Companion pill container */
 .narad-hud-pill {
     height: 36px;
-    padding: 0 12px;
+    padding: 0;
     spacing: 8px;
-    border-radius: 9999px;
-    background-color: #252423;
-    border: 1px solid #4c4a48;
+    border-radius: 18px;
+    background-color: transparent;
+    border: none;
     color: #f0eeeb;
 }
 
@@ -193,11 +98,11 @@
     height: auto;
 }
 
-/* Live waveform bars */
+/* 16-band vocal frequency response waveform */
 .bars,
 .narad-hud-wave {
-    spacing: 2px;
-    height: 14px;
+    spacing: 0;
+    height: 24px;
 }
 
 .bars span,
@@ -205,16 +110,19 @@
 .bars-bar,
 .narad-hud-wave-bar {
     width: 3px;
-    border-radius: 2px;
+    margin: 0 1px;
+    border-radius: 1.5px;
     background-color: #3584e4;
+    transition-duration: 50ms;
 }
 
-/* Wave dot indicator */
+/* Micro status dot */
 .hud-dot {
     width: 6px;
     height: 6px;
-    border-radius: 9999px;
+    border-radius: 3px;
     background-color: #3584e4;
+    transition-duration: 200ms;
 }
 
 /* Transcribing spinner ring */
@@ -266,7 +174,7 @@ StIcon.spinner,
     padding: 1px 6px;
     border-radius: 4px;
     background-color: #383635;
-    border: 1px solid #4c4a48;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: #b4b1ad;
     font-size: 10px;
     font-family: "IBM Plex Mono", "Noto Sans Mono", monospace;
@@ -278,16 +186,151 @@ StIcon.spinner,
     margin-left: 12px;
 }
 
-/* Popover context menu (Libadwaita warm-charcoal) */
+/* Listening state (Adwaita Blue #3584e4) */
+.narad-hud.is-listening,
+.narad-hud.listening,
+.narad-hud-pill-listening {
+    border-color: rgba(53, 132, 228, 0.65);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 0 14px rgba(53, 132, 228, 0.25);
+}
+
+.narad-hud-anchor-listening {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.narad-hud-anchor-listening StIcon,
+.narad-hud.is-listening .narad-hud-anchor StIcon {
+    icon-size: 14px;
+    color: #3584e4;
+}
+
+/* Processing / wave settling state */
+.narad-hud.is-processing,
+.narad-hud.processing,
+.narad-hud-pill-processing {
+    border-color: rgba(53, 132, 228, 0.40);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 0 10px rgba(53, 132, 228, 0.18);
+}
+
+.narad-hud-anchor-processing {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.narad-hud-anchor-processing StIcon,
+.narad-hud.is-processing .narad-hud-anchor StIcon,
+.narad-hud-anchor-processing .spinner,
+.narad-hud-spinner {
+    icon-size: 14px;
+    color: #78aeed;
+}
+
+.narad-hud.is-processing .narad-hud-wave-bar {
+    background-color: rgba(53, 132, 228, 0.55);
+}
+
+/* Inserted / committed outcome pulse (Ok green #57ab5a) */
+.narad-hud.is-inserted,
+.narad-hud.inserted,
+.narad-hud.is-result,
+.narad-hud-pill-copied {
+    border-color: rgba(87, 171, 90, 0.65);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 0 14px rgba(87, 171, 90, 0.35);
+}
+
+.narad-hud-anchor-copied {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.narad-hud-anchor-copied StLabel,
+.narad-hud-anchor-copied .ok-icon,
+.narad-hud.is-inserted .ok-icon,
+.narad-hud.is-result .ok-icon,
+.ok-icon {
+    color: #57ab5a;
+    font-weight: 700;
+    font-size: 14px;
+}
+
+/* Copied to clipboard outcome pulse */
+.narad-hud.is-copied,
+.narad-hud.copied {
+    border-color: rgba(87, 171, 90, 0.65);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 0 14px rgba(87, 171, 90, 0.35);
+}
+
+.narad-hud.is-copied .ok-icon {
+    color: #57ab5a;
+    font-weight: 700;
+    font-size: 14px;
+}
+
+/* Cancelled outcome pulse */
+.narad-hud.is-cancelled,
+.narad-hud.cancelled,
+.narad-hud-pill-cancelled {
+    border-color: rgba(180, 177, 173, 0.30);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+.narad-hud-anchor-cancelled {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.narad-hud-anchor-cancelled StLabel,
+.narad-hud.is-cancelled StLabel {
+    color: #b4b1ad;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+/* Error outcome pulse (Danger red #e01b24) */
+.narad-hud.is-error,
+.narad-hud.error,
+.narad-hud-pill-error {
+    border-color: rgba(224, 27, 36, 0.65);
+    box-shadow: 0 8px 24px -2px rgba(0, 0, 0, 0.55), 0 0 14px rgba(224, 27, 36, 0.35);
+}
+
+.narad-hud-anchor-error {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.narad-hud-anchor-error StIcon,
+.narad-hud.is-error StIcon {
+    icon-size: 14px;
+    color: #e01b24;
+}
+
+/* History paused */
+.narad-hud-anchor-paused {
+    background-color: rgba(180, 177, 173, 0.18);
+    border-color: rgba(255, 255, 255, 0.08);
+}
+
+.narad-hud-anchor-paused StIcon {
+    icon-size: 12px;
+    color: #f0eeeb;
+}
+
+.narad-hud-pill-paused {
+    border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Popover context menu (Libadwaita dark surface) */
 .popover,
 .popup-menu,
 .popup-menu-content {
-    background-color: #2d2c2b;
-    border: 1px solid #4c4a48;
-    border-radius: 8px;
+    background-color: rgba(45, 44, 43, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
     padding: 6px;
     color: #f0eeeb;
-    box-shadow: none;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
 }
 
 .popup-menu-item {
@@ -308,7 +351,7 @@ StIcon.spinner,
 }
 
 .popup-separator-menu-item {
-    background-color: #4c4a48;
+    background-color: rgba(255, 255, 255, 0.08);
     height: 1px;
     margin: 4px 6px;
 }
@@ -317,46 +360,9 @@ StIcon.spinner,
 .narad-hud-hint {
     padding: 3px 8px;
     border-radius: 4px;
-    background-color: #252423;
-    border: 1px solid #4c4a48;
+    background-color: rgba(30, 30, 30, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: #b4b1ad;
     font-size: 11px;
     font-family: "IBM Plex Mono", "Noto Sans Mono", monospace;
 }
-
-/* Floating HUD action buttons — Stop & Discard (Quiet Precision) */
-#narad-stop-btn,
-#narad-discard-btn {
-    min-height: 28px;
-    min-width: 28px;
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 9999px;
-    background-color: rgba(45, 43, 40, 0.95);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    color: #edebeb;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-#narad-stop-btn:hover,
-#narad-discard-btn:hover {
-    background-color: rgba(58, 55, 51, 0.95);
-    border-color: #e08a1e;
-    color: #f59e32;
-}
-
-#narad-stop-btn:focus,
-#narad-discard-btn:focus {
-    border-color: #e08a1e;
-    background-color: rgba(224, 138, 30, 0.20);
-    outline: none;
-}
-
-#narad-stop-btn:active,
-#narad-discard-btn:active {
-    background-color: #e08a1e;
-    border-color: #e08a1e;
-    color: #1c1b1a;
-}
-

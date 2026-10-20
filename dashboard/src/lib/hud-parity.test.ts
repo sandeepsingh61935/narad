@@ -9,9 +9,13 @@ const extensionSource = readFileSync(
   "utf8",
 );
 
-test("the Shell HUD uses the screen-state sentences", () => {
+const stylesheetSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "../../../extension/stylesheet.css"),
+  "utf8",
+);
+
+test("the Shell HUD uses the screen-state outcome sentences", () => {
   const sentences = [
-    "Transcribing…",
     "Inserted",
     "Copied to clipboard",
     "No text field focused",
@@ -70,14 +74,7 @@ test("right-click menu includes keycap accelerators for modes", () => {
 test("clean mode is in right-click menu with accelerator and selection mode is supported", () => {
   assert.match(extensionSource, /clean:\s*'Ctrl\+Alt\+2'/);
   assert.match(extensionSource, /'plain',\s*'clean',\s*'email',\s*'bullet',\s*'code'/);
-  assert.match(
-    extensionSource,
-    /this\._pillPrimary\.text\s*=\s*`\$\{this\._mode\s*\|\|\s*DEFAULT_MODE\}\s*·\s*EN`/,
-  );
-  assert.match(
-    extensionSource,
-    /this\._pillSecondary\.text\s*=\s*`\$\{this\._mode\s*\|\|\s*DEFAULT_MODE\}\s*·\s*EN`/,
-  );
+  assert.match(extensionSource, /<method name="SelectionCommand"\/>/);
 });
 
 test("right-click menu dynamically updates Pause history label", () => {
@@ -95,54 +92,183 @@ test("processing anchor state does not rely on color alone", () => {
   assert.match(procBlock, /_setAnchorChild\(this\._anchorIcon\)/);
 });
 
-test("companion HUD displays mode and language pair during listening and processing (FR-DOT-5)", () => {
-  const listenStart = extensionSource.indexOf("case 'listening':");
-  const procStart = extensionSource.indexOf("case 'processing':");
-  const insertedStart = extensionSource.indexOf("case 'inserted':");
-  assert.ok(listenStart >= 0 && procStart > listenStart && insertedStart > procStart);
-
-  const listenBlock = extensionSource.slice(listenStart, procStart);
-  const procBlock = extensionSource.slice(procStart, insertedStart);
-
+test("HUD instantiates exactly 16 vocal frequency response wave bars (FR-DOT-2, R1)", () => {
+  // Loop bounds or constant for 16 bars
   assert.match(
-    listenBlock,
-    /this\._pillPrimary\.text\s*=\s*`\$\{this\._mode\s*\|\|\s*DEFAULT_MODE\}\s*·\s*EN`/,
+    extensionSource,
+    /(?:for\s*\(\s*let\s+i\s*=\s*0;\s*i\s*<\s*16;\s*i\+\+\)|(?:const|let|var)\s+NUM_BARS\s*=\s*16)/,
+    "missing 16-bar generation loop or constant",
   );
+  // Widget class for wave bars
   assert.match(
-    procBlock,
-    /this\._pillSecondary\.text\s*=\s*`\$\{this\._mode\s*\|\|\s*DEFAULT_MODE\}\s*·\s*EN`/,
+    extensionSource,
+    /style_class:\s*['"][^'"]*narad-hud-wave-bar[^'"]*['"]/,
+    "missing narad-hud-wave-bar style class on wave bars",
+  );
+  // Level signal handler iterates across wave bars
+  assert.match(
+    extensionSource,
+    /_waveBars\.length/,
+    "level handler must iterate across _waveBars array",
   );
 });
 
-test("companion HUD includes clickable Stop & Insert and Discard buttons in listening state", () => {
-  assert.match(extensionSource, /name:\s*['"]narad-stop-btn['"]/);
-  assert.match(extensionSource, /name:\s*['"]narad-discard-btn['"]/);
-  assert.match(extensionSource, /label:\s*['"]■ Stop & Insert['"]/);
-  assert.match(extensionSource, /label:\s*['"]× Discard['"]/);
-
+test("active HUD displays zero textual transcription or elapsed timer clutter (FR-DOT-2, FR-DOT-5, R1)", () => {
   const listenStart = extensionSource.indexOf("case 'listening':");
   const procStart = extensionSource.indexOf("case 'processing':");
   assert.ok(listenStart >= 0 && procStart > listenStart);
   const listenBlock = extensionSource.slice(listenStart, procStart);
 
-  assert.match(listenBlock, /this\._stopBtn\.visible\s*=\s*true/);
-  assert.match(listenBlock, /this\._discardBtn\.visible\s*=\s*true/);
+  // Must not set mode text in listening pill
+  assert.equal(
+    /this\._pillPrimary\.text\s*=\s*`\$\{this\._mode/.test(listenBlock),
+    false,
+    "listening state must not display mode string in HUD pill",
+  );
+  // Must not display elapsed timer in listening pill
+  assert.equal(
+    listenBlock.includes("0:00"),
+    false,
+    "listening state must not display '0:00' timer in HUD pill",
+  );
+  assert.equal(
+    listenBlock.includes("_startElapsed()"),
+    false,
+    "listening state must not invoke _startElapsed() in HUD pill",
+  );
 
-  // In base state reset, buttons are hidden
+  // Partial transcript must not overwrite HUD primary label
+  const partialStart = extensionSource.indexOf("_onPartialTranscript(");
+  if (partialStart >= 0) {
+    const partialEnd = extensionSource.indexOf("}", partialStart);
+    const partialBlock = extensionSource.slice(partialStart, partialEnd + 1);
+    assert.equal(
+      partialBlock.includes("this._pillPrimary.text"),
+      false,
+      "partial transcript must not be written to HUD pill label",
+    );
+  }
+});
+
+test("active HUD contains zero stop/discard button clutter (FR-DOT-2, R1)", () => {
+  // In extension.js
+  assert.equal(
+    extensionSource.includes("■ Stop & Insert"),
+    false,
+    "active HUD must not instantiate '■ Stop & Insert' button label",
+  );
+  assert.equal(
+    extensionSource.includes("× Discard"),
+    false,
+    "active HUD must not instantiate '× Discard' button label",
+  );
+
+  const listenStart = extensionSource.indexOf("case 'listening':");
+  const procStart = extensionSource.indexOf("case 'processing':");
+  assert.ok(listenStart >= 0 && procStart > listenStart);
+  const listenBlock = extensionSource.slice(listenStart, procStart);
+  assert.equal(
+    listenBlock.includes("_stopBtn.visible = true"),
+    false,
+    "listening state must not show stop button",
+  );
+  assert.equal(
+    listenBlock.includes("_discardBtn.visible = true"),
+    false,
+    "listening state must not show discard button",
+  );
+
+  // In stylesheet.css
+  assert.equal(
+    stylesheetSource.includes("#narad-stop-btn"),
+    false,
+    "stylesheet must not define legacy #narad-stop-btn",
+  );
+  assert.equal(
+    stylesheetSource.includes("#narad-discard-btn"),
+    false,
+    "stylesheet must not define legacy #narad-discard-btn",
+  );
+});
+
+test("stylesheet adheres to Libadwaita dark visual system and Adwaita Blue accent (ADR-006, R1)", () => {
+  // Adwaita Blue accent #3584e4 present for wave bars and active accents
+  assert.match(
+    stylesheetSource,
+    /#3584e4/,
+    "stylesheet must include Adwaita Blue accent #3584e4",
+  );
+
+  // Verify wave bars use Adwaita Blue
+  const waveBarIndex = stylesheetSource.indexOf(".narad-hud-wave-bar");
+  assert.ok(waveBarIndex >= 0, "missing .narad-hud-wave-bar selector");
+  const waveBarEnd = stylesheetSource.indexOf("}", waveBarIndex);
+  const waveBarBlock = stylesheetSource.slice(waveBarIndex, waveBarEnd);
+  assert.match(
+    waveBarBlock,
+    /#3584e4/,
+    "wave bars must use Adwaita Blue #3584e4",
+  );
+
+  // No legacy saffron accent in HUD
+  assert.equal(
+    stylesheetSource.includes("#e08a1e"),
+    false,
+    "stylesheet must not retain legacy saffron #e08a1e accent",
+  );
+
+  // Libadwaita dark surface background tokens
+  assert.match(stylesheetSource, /#252423|#2d2c2b|#1e1d1c/, "missing Libadwaita dark surface background");
+  assert.match(stylesheetSource, /#4c4a48/, "missing Libadwaita border token #4c4a48");
+
+  // Geometry: 36px height capsule and 28px anchor
+  assert.match(stylesheetSource, /height:\s*36px/, "capsule must specify 36px height");
+  assert.match(stylesheetSource, /(?:width|min-width):\s*28px/, "anchor must specify 28px dimension");
+});
+
+test("HUD manages transitions for idle, listening, processing, and transient outcome states (FR-DOT-2, R1)", () => {
   const applyStateStart = extensionSource.indexOf("_applyState(state)");
-  const switchStart = extensionSource.indexOf("switch (state)", applyStateStart);
-  const baseBlock = extensionSource.slice(applyStateStart, switchStart);
-  assert.match(baseBlock, /this\._stopBtn\.visible\s*=\s*false/);
-  assert.match(baseBlock, /this\._discardBtn\.visible\s*=\s*false/);
+  assert.ok(applyStateStart >= 0, "missing _applyState method");
+  const applyStateEnd = extensionSource.indexOf("    _scheduleIdle(", applyStateStart);
+  assert.ok(applyStateEnd > applyStateStart, "_applyState must precede _scheduleIdle");
+  const applyStateBlock = extensionSource.slice(applyStateStart, applyStateEnd);
 
-  // Handlers wire to daemon D-Bus StopAndInsert/Stop and Discard/Cancel
-  assert.match(extensionSource, /<method name="Stop"\/>/);
-  assert.match(extensionSource, /<method name="StopAndInsert"\/>/);
-  assert.match(extensionSource, /<method name="Discard"\/>/);
-  assert.match(extensionSource, /_onStopClick/);
-  assert.match(extensionSource, /StopAndInsertRemote/);
-  assert.match(extensionSource, /_onDiscardClick/);
-  assert.match(extensionSource, /DiscardRemote/);
+  // All required states handled in switch
+  const expectedStates = [
+    "case 'idle':",
+    "case 'listening':",
+    "case 'processing':",
+    "case 'inserted':",
+    "case 'copied':",
+    "case 'cancelled':",
+    "case 'error':",
+  ];
+  for (const st of expectedStates) {
+    assert.ok(applyStateBlock.includes(st), `_applyState missing state handler: ${st}`);
+  }
+
+  // Listening state reveals waveform
+  const listenIdx = applyStateBlock.indexOf("case 'listening':");
+  const procIdx = applyStateBlock.indexOf("case 'processing':");
+  const listenBlock = applyStateBlock.slice(listenIdx, procIdx);
+  assert.match(
+    listenBlock,
+    /this\._wave\.visible\s*=\s*true/,
+    "listening state must make waveform visible",
+  );
+
+  // Transient outcome states schedule auto-return to idle
+  const outcomeStates = ["inserted", "copied", "cancelled"];
+  for (const outcome of outcomeStates) {
+    const outcomeIdx = applyStateBlock.indexOf(`case '${outcome}':`);
+    const nextCase = applyStateBlock.indexOf("case ", outcomeIdx + 10);
+    const block = applyStateBlock.slice(outcomeIdx, nextCase > 0 ? nextCase : undefined);
+    assert.match(
+      block,
+      /_scheduleIdle/,
+      `outcome state '${outcome}' must call _scheduleIdle for transient pulse`,
+    );
+  }
 });
 
 test("extension enforces input source switching and crash watchdog recovery contract", () => {
@@ -154,8 +280,9 @@ test("extension enforces input source switching and crash watchdog recovery cont
   // Activates narad on listening/recording
   const syncStart = extensionSource.indexOf("_syncInputSource(state) {");
   assert.ok(syncStart >= 0, "missing _syncInputSource definition");
-  const syncEnd = extensionSource.indexOf("_onStopClick()", syncStart);
-  assert.ok(syncEnd > syncStart, "_syncInputSource definition must precede _onStopClick");
+  // Robust delimiter using outer method closing brace
+  const syncEnd = extensionSource.indexOf("\n    }\n", syncStart);
+  assert.ok(syncEnd > syncStart, "_syncInputSource closing brace must be found");
   const syncFn = extensionSource.slice(syncStart, syncEnd);
   assert.match(syncFn, /listening/);
   assert.match(syncFn, /_activateNaradInputSource/);
@@ -179,37 +306,9 @@ test("extension enforces input source switching and crash watchdog recovery cont
   assert.match(disableBlock, /this\._restoreOriginalInputSource\(\)/);
 });
 
-test("stylesheet styles #narad-stop-btn and #narad-discard-btn with Quiet Precision", () => {
-  const stylesheetSource = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../../../extension/stylesheet.css"),
-    "utf8",
-  );
-
-  assert.match(stylesheetSource, /#narad-stop-btn/);
-  assert.match(stylesheetSource, /#narad-discard-btn/);
-
-  // Touch target >= 28px
-  assert.match(stylesheetSource, /min-height:\s*28px/);
-  assert.match(stylesheetSource, /min-width:\s*28px/);
-
-  // Warm charcoal background
-  assert.match(stylesheetSource, /background-color:\s*rgba\(45,\s*43,\s*40/);
-
-  // Saffron hover accent
-  assert.match(stylesheetSource, /#narad-stop-btn:hover/);
-  assert.match(stylesheetSource, /#narad-discard-btn:hover/);
-  assert.match(stylesheetSource, /#e08a1e/);
-
-  // Visible focus state
-  assert.match(stylesheetSource, /#narad-stop-btn:focus/);
-  assert.match(stylesheetSource, /#narad-discard-btn:focus/);
-});
-
 test("preserves existing hotkeys for toggle and cancel", () => {
   assert.match(extensionSource, /Ctrl\+Alt\+Space/);
   assert.match(extensionSource, /_bindEsc/);
   assert.match(extensionSource, /_unbindEsc/);
   assert.match(extensionSource, /_onEscCancel/);
 });
-
-

@@ -1,10 +1,13 @@
 # Narad GNOME Shell extension
 
-Floating, always-on-top dictation **HUD** for **GNOME Shell 50** on Wayland, aligned with the Stitch **Quiet Precision** sheet (`narad_floating_hud_component_sheet`).
+Floating, always-on-top dictation **HUD** for **GNOME Shell 50** on Wayland, adhering to the **Libadwaita dark** visual system:
 
-- **Idle:** ~28px circular anchor (warm charcoal / saffron hover core)
-- **Listening / processing / copied / error:** companion frosted pill (waveform, mode, language, toasts)
-- Driven by `dev.narad.Daemon` over D-Bus when available; demo click-cycle if the daemon is missing
+- **Idle:** ~28px circular anchor (Libadwaita dark `#1e1e1e` / `#2d2c2b` surface with Adwaita Blue `#3584e4` hover core).
+- **Listening:** Ultra-minimalist ~140px × 36px capsule hosting a 16-band vocal frequency response visualizer reacting dynamically to ~30 Hz PipeWire Level D-Bus signals in Adwaita Blue (`#3584e4`).
+- **Processing:** Settling harmonic waveform ripple (4px–8px) with synchronizing spinner anchor.
+- **Outcomes:** Transient status pulses (`inserted`, `copied`, `cancelled`, `error`) auto-collapsing to the idle anchor.
+- **Zero Clutter:** Zero textual transcription clutter, zero elapsed time, and zero buttons in the active HUD; live text is rendered directly at the application cursor via IBus.
+- Driven by `dev.narad.Daemon` over D-Bus when available; demo click-cycle if the daemon is missing.
 
 ## Requirements
 
@@ -62,20 +65,20 @@ gnome-extensions info narad@narad.dev
 gnome-extensions list --enabled | grep narad
 ```
 
-## Manual verify (Slices D + E)
+## Manual verify
 
 1. Install/symlink + enable; **log out/in** on Wayland so Shell rescans the extension.
-2. Confirm Quiet Precision HUD near top-right; hover idle shows `Ctrl+Alt+Space`.
-3. **Without daemon:** click cycles demo states; right-click hides the HUD locally.
+2. Confirm Minimalist HUD near top-right; hover idle shows `Ctrl+Alt+Space` hint.
+3. **Without daemon:** click cycles demo states; right-click opens mode popover menu.
 4. Start daemon: `cargo run -p naradd` (session bus).
 5. Journal should show `[narad] connected to dev.narad.Daemon`.
-6. **Click** HUD → `Toggle` → listening (saffron + pill); click again → idle.
+6. **Click** HUD → `Toggle` → listening (~140px × 36px capsule with 16-band Adwaita Blue waveform); click again → idle.
    Or: `narad toggle` / `narad stop` and watch HUD follow `StateChanged`.
-7. While **listening**, press **Esc** → `Cancel` → idle. Esc must **not** be grabbed when idle.
+7. While **listening**, speak and watch the 16 bars respond to vocal frequencies; press **Esc** → `Cancel` → idle. Esc must **not** be grabbed when idle.
 8. **Right-click** → `Properties.Set HudVisible=false` (daemon owns state; HUD hides). Restore with:
    `busctl --user set-property dev.narad.Daemon /dev/narad/Daemon dev.narad.Daemon HudVisible b true`
 9. **Drag** the HUD; position is saved to `~/.config/narad/hud-position.json` and restored on enable (FR-DOT-1).
-10. Listening pill shows **mode + elapsed** only (no Phase-3 lang/model fakes). Brief **inserted** / **cancelled** outcomes follow daemon `StateChanged`.
+10. Active listening capsule displays **zero text clutter**; pre-edit text is shown at the cursor. Brief **inserted** / **cancelled** outcomes follow daemon `StateChanged`.
 
 Logs:
 
@@ -88,10 +91,10 @@ journalctl -f -o cat /usr/bin/gnome-shell
 | Input | Daemon present | No daemon |
 |---|---|---|
 | Primary click | `Toggle(Mode)` | Demo state cycle |
-| Right-click | `HudVisible=false` | Hide locally |
-| Esc while listening | `Cancel()` | Local → idle |
+| Right-click | Context popover menu | Mode popover menu |
+| Esc while listening | `Cancel()` / `Discard()` | Local → idle |
 | Esc otherwise | Not bound | Not bound |
-| `StateChanged` / `Level` | Drive HUD / waveform | — |
+| `StateChanged` / `Level` | Drive HUD / 16-band waveform | — |
 | `HudVisible` property | Show/hide chrome | — |
 
 ## Wayland notes
@@ -105,7 +108,7 @@ journalctl -f -o cat /usr/bin/gnome-shell
 | File | Role |
 |------|------|
 | `metadata.json` | Extension UUID `narad@narad.dev`, Shell 50 |
-| `stylesheet.css` | Quiet Precision tokens (saffron, charcoal, pill) |
-| `extension.js` | HUD UI, D-Bus client, Esc grab, drag |
+| `stylesheet.css` | Libadwaita dark tokens (charcoal `#1e1e1e`/`#2d2c2b`, Adwaita Blue `#3584e4`, 16-band capsule) |
+| `extension.js` | HUD UI, 16-band frequency visualizer, D-Bus client, Esc grab, drag |
 
 UUID and install directory name must stay `narad@narad.dev`.

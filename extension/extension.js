@@ -22,6 +22,12 @@ const ANCHOR_SIZE = 28;
 const DEFAULT_MODE = 'plain';
 const OUTCOME_IDLE_MS = 1200;
 
+const NUM_WAVE_BARS = 16;
+const WAVE_BAR_WIDTH = 3;
+const WAVE_BAR_GAP = 2;
+const WAVE_FLOOR_PX = 4;
+const WAVE_PEAK_PX = 24;
+
 const DAEMON_NAME = 'dev.narad.Daemon';
 const DAEMON_PATH = '/dev/narad/Daemon';
 const DAEMON_IFACE = 'dev.narad.Daemon';
@@ -155,23 +161,7 @@ export default class NaradExtension extends Extension {
         });
         this._pill.spacing = 8;
 
-        this._wave = new St.BoxLayout({
-            style_class: 'bars narad-hud-wave',
-            vertical: false,
-            y_align: Clutter.ActorAlign.CENTER,
-            visible: false,
-        });
-        this._wave.spacing = 2;
-        this._waveBars = [];
-        for (let i = 0; i < 4; i++) {
-            const bar = new St.Widget({
-                style_class: 'bars-bar narad-hud-wave-bar',
-                width: 3,
-                height: 4 + i * 2,
-            });
-            this._waveBars.push(bar);
-            this._wave.add_child(bar);
-        }
+        this._initWave();
 
         this._pillIcon = new St.Icon({
             style_class: 'spinner narad-hud-spinner',
@@ -215,29 +205,6 @@ export default class NaradExtension extends Extension {
             visible: false,
         });
 
-        this._stopBtn = new St.Button({
-            name: 'narad-stop-btn',
-            style_class: 'narad-hud-btn',
-            can_focus: true,
-            reactive: true,
-            track_hover: true,
-            label: '■ Stop & Insert',
-            visible: false,
-        });
-
-        this._discardBtn = new St.Button({
-            name: 'narad-discard-btn',
-            style_class: 'narad-hud-btn',
-            can_focus: true,
-            reactive: true,
-            track_hover: true,
-            label: '× Discard',
-            visible: false,
-        });
-
-        this._connect(this._stopBtn, 'clicked', () => this._onStopClick());
-        this._connect(this._discardBtn, 'clicked', () => this._onDiscardClick());
-
         this._pill.add_child(this._wave);
         this._pill.add_child(this._pillIcon);
         this._pill.add_child(this._pillPrimary);
@@ -245,8 +212,6 @@ export default class NaradExtension extends Extension {
         this._pill.add_child(this._pillSecondary);
         this._pill.add_child(this._pillDot);
         this._pill.add_child(this._pillKeycap);
-        this._pill.add_child(this._stopBtn);
-        this._pill.add_child(this._discardBtn);
         this._pill.add_child(this._pillSep2);
         this._pill.add_child(this._pillTertiary);
 
@@ -271,9 +236,6 @@ export default class NaradExtension extends Extension {
                 return Clutter.EVENT_STOP;
             }
             if (button !== Clutter.BUTTON_PRIMARY)
-                return Clutter.EVENT_PROPAGATE;
-            const source = event.get_source();
-            if (this._isDescendant(source, this._stopBtn) || this._isDescendant(source, this._discardBtn))
                 return Clutter.EVENT_PROPAGATE;
             const [x, y] = event.get_coords();
             this._press = {
@@ -306,9 +268,6 @@ export default class NaradExtension extends Extension {
         });
         this._connect(this._root, 'button-release-event', (_actor, event) => {
             if (event.get_button() !== Clutter.BUTTON_PRIMARY)
-                return Clutter.EVENT_PROPAGATE;
-            const source = event.get_source();
-            if (this._isDescendant(source, this._stopBtn) || this._isDescendant(source, this._discardBtn))
                 return Clutter.EVENT_PROPAGATE;
             if (this._press && !this._press.moved)
                 this._onToggleClick();
@@ -903,8 +862,8 @@ export default class NaradExtension extends Extension {
         }
     }
 
-    _onStopClick() {
-        console.log('[narad] Stop clicked');
+    _stop() {
+        console.log('[narad] Stop');
         if (this._daemonConnected && this._proxy) {
             if (typeof this._proxy.StopAndInsertRemote === 'function') {
                 this._proxy.StopAndInsertRemote((_result, error) => {
@@ -931,8 +890,12 @@ export default class NaradExtension extends Extension {
         this._applyState('inserted');
     }
 
-    _onDiscardClick() {
-        console.log('[narad] Discard clicked');
+    _onStopClick() {
+        this._stop();
+    }
+
+    _cancel() {
+        console.log('[narad] Cancel / Discard');
         if (this._daemonConnected && this._proxy) {
             if (typeof this._proxy.DiscardRemote === 'function') {
                 this._proxy.DiscardRemote((_result, error) => {
@@ -959,9 +922,13 @@ export default class NaradExtension extends Extension {
         this._applyState('cancelled');
     }
 
+    _onDiscardClick() {
+        this._cancel();
+    }
+
     _onEscCancel() {
         console.log('[narad] Esc → Cancel / Discard');
-        this._onDiscardClick();
+        this._cancel();
     }
 
     _bindEsc() {
@@ -1045,8 +1012,6 @@ export default class NaradExtension extends Extension {
         this._pillTertiary.visible = false;
         this._pillDot.visible = false;
         this._pillKeycap.visible = false;
-        this._stopBtn.visible = false;
-        this._discardBtn.visible = false;
         this._hint.visible = false;
         this._pillPrimary.style_class = 'hud-label narad-hud-text';
         this._pillSecondary.style_class = 'hud-meta narad-hud-text-accent';
@@ -1054,6 +1019,8 @@ export default class NaradExtension extends Extension {
         switch (state) {
         case 'idle':
             this._setAnchorChild(this._anchorCore);
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             break;
 
         case 'listening':
@@ -1063,12 +1030,9 @@ export default class NaradExtension extends Extension {
             this._anchorIcon.style_class = '';
             this._setAnchorChild(this._anchorIcon);
             this._pill.visible = true;
-            this._pillPrimary.text = `${this._mode || DEFAULT_MODE} · EN`;
-            this._pillSep1.visible = true;
-            this._pillSecondary.visible = true;
-            this._pillSecondary.style_class = 'hud-meta narad-hud-text-muted';
-            this._elapsedSec = 0;
-            this._pillSecondary.text = '0:00';
+            this._pillPrimary.visible = false;
+            this._pillSep1.visible = false;
+            this._pillSecondary.visible = false;
             this._pillDot.visible = true;
             if (this._animationsEnabled()) {
                 this._wave.visible = true;
@@ -1077,9 +1041,6 @@ export default class NaradExtension extends Extension {
                 this._pillIcon.icon_name = 'audio-input-microphone-symbolic';
                 this._pillIcon.visible = true;
             }
-            this._stopBtn.visible = true;
-            this._discardBtn.visible = true;
-            this._startElapsed();
             break;
 
         case 'processing':
@@ -1088,14 +1049,18 @@ export default class NaradExtension extends Extension {
             this._anchorIcon.style_class = 'spinner narad-hud-spinner';
             this._setAnchorChild(this._anchorIcon);
             this._pill.visible = true;
-            this._pillIcon.icon_name = 'emblem-synchronizing-symbolic';
-            this._pillIcon.style_class = 'spinner narad-hud-spinner';
-            this._pillIcon.visible = true;
+            this._pill.add_style_class_name('narad-hud-pill-processing');
+            this._pillDot.visible = true;
             this._pillPrimary.text = 'Transcribing…';
-            this._pillSep1.visible = true;
-            this._pillSecondary.visible = true;
-            this._pillSecondary.style_class = 'hud-meta narad-hud-text-muted';
-            this._pillSecondary.text = `${this._mode || DEFAULT_MODE} · EN`;
+            this._pillPrimary.visible = false;
+            if (this._animationsEnabled()) {
+                this._wave.visible = true;
+                this._startProcessingWave();
+            } else {
+                this._pillIcon.icon_name = 'emblem-synchronizing-symbolic';
+                this._pillIcon.style_class = 'spinner narad-hud-spinner';
+                this._pillIcon.visible = true;
+            }
             break;
 
         case 'inserted':
@@ -1107,6 +1072,8 @@ export default class NaradExtension extends Extension {
             this._pill.add_style_class_name('narad-hud-pill-copied');
             this._pillPrimary.style_class = 'hud-label narad-hud-text-success';
             this._pillPrimary.text = 'Inserted';
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             this._scheduleIdle(OUTCOME_IDLE_MS);
             break;
 
@@ -1125,6 +1092,8 @@ export default class NaradExtension extends Extension {
             this._pillSecondary.text = 'No text field focused';
             this._pillKeycap.text = this._outcomeDetail() || 'Ctrl+V';
             this._pillKeycap.visible = true;
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             this._scheduleIdle(2200);
             break;
 
@@ -1137,6 +1106,8 @@ export default class NaradExtension extends Extension {
             this._pill.add_style_class_name('narad-hud-pill-cancelled');
             this._pillPrimary.style_class = 'hud-label narad-hud-text-muted';
             this._pillPrimary.text = 'Cancelled';
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             this._scheduleIdle(OUTCOME_IDLE_MS);
             break;
 
@@ -1156,6 +1127,8 @@ export default class NaradExtension extends Extension {
                 this._pillSecondary.style_class = 'hud-meta narad-hud-text-muted';
                 this._pillSecondary.text = deleted;
             }
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             this._scheduleIdle(OUTCOME_IDLE_MS);
             break;
         }
@@ -1176,6 +1149,8 @@ export default class NaradExtension extends Extension {
                 this._pillSecondary.style_class = 'hud-meta narad-hud-text-muted';
                 this._pillSecondary.text = 'Check audio settings';
             }
+            for (let i = 0; i < this._waveBars.length; i++)
+                this._waveBars[i].height = WAVE_FLOOR_PX;
             this._scheduleIdle(3200);
             break;
         }
@@ -1241,6 +1216,27 @@ export default class NaradExtension extends Extension {
         this._pillTertiary.text = pauseText;
     }
 
+    _initWave() {
+        this._wave = new St.BoxLayout({
+            style_class: 'bars narad-hud-wave',
+            vertical: false,
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this._wave.spacing = WAVE_BAR_GAP;
+        this._waveBars = [];
+        for (let i = 0; i < 16; i++) {
+            const bar = new St.Widget({
+                style_class: 'bars-bar narad-hud-wave-bar',
+                width: WAVE_BAR_WIDTH,
+                height: WAVE_FLOOR_PX,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            this._waveBars.push(bar);
+            this._wave.add_child(bar);
+        }
+    }
+
     _animationsEnabled() {
         return St.Settings.get().enable_animations;
     }
@@ -1249,37 +1245,69 @@ export default class NaradExtension extends Extension {
         if (this._state !== 'listening' || !this._animationsEnabled())
             return;
         this._levelDriven = true;
-        const level = Math.max(0, Math.min(1, Number(rms) || 0));
-        for (let i = 0; i < this._waveBars.length; i++) {
-            const base = 4 + i * 2.5;
+        const rawRms = Math.max(0, Number(rms) || 0);
+        // Dynamic square-root scaling: human speech RMS is typically 0.02 - 0.25
+        const level = Math.min(1.0, Math.sqrt(rawRms) * 1.8);
+        this._wavePhase = (this._wavePhase || 0) + 0.22;
+        const numBars = this._waveBars.length;
+        for (let i = 0; i < numBars; i++) {
+            const dist = (i - 7.5) / 7.5;
+            const bell = Math.exp(-dist * dist * 2.2);
+            const ripple = Math.sin(this._wavePhase + i * 0.45) * 0.18;
+            const norm = Math.max(0, Math.min(1.0, (bell * 0.85 + ripple) * level));
             this._waveBars[i].height = Math.max(
-                2,
-                Math.min(14, Math.floor(2 + base * level * (0.55 + 0.45 * Math.random()))),
+                WAVE_FLOOR_PX,
+                Math.min(WAVE_PEAK_PX, Math.round(WAVE_FLOOR_PX + norm * 20)),
             );
         }
     }
 
-    _onPartialTranscript(text) {
-        if (!text || typeof text !== 'string')
-            return;
-        const trimmed = text.trim();
-        if (!trimmed)
-            return;
-        if (this._state === 'listening' || this._state === 'recording') {
-            this._pillPrimary.text = trimmed;
-        }
+    _onPartialTranscript(_text) {
+        // Requirement R1 & FR-DOT-5: Zero transcription text in the HUD.
+        // Live streaming pre-edit tokens are rendered exclusively at the application
+        // cursor via IBus UpdatePreeditText. Do not write to HUD pill label.
     }
 
     _startWave() {
         if (!this._animationsEnabled())
             return;
-        this._waveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+        this._waveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
             if (this._state !== 'listening')
                 return GLib.SOURCE_REMOVE;
             if (this._levelDriven)
                 return GLib.SOURCE_CONTINUE;
-            for (let i = 0; i < this._waveBars.length; i++)
-                this._waveBars[i].height = 4 + Math.floor(Math.random() * 10);
+
+            this._simPhase = (this._simPhase || 0) + 0.12;
+            const simEnvelope = Math.max(
+                0,
+                Math.sin(this._simPhase * 0.5) * 0.7 + Math.cos(this._simPhase * 0.2) * 0.3,
+            );
+            const numBars = this._waveBars.length;
+            for (let i = 0; i < numBars; i++) {
+                const dist = (i - 7.5) / 7.5;
+                const bell = Math.exp(-dist * dist * 2.2);
+                const ripple = Math.sin(this._simPhase * 2.0 + i * 0.45) * 0.2;
+                const norm = Math.max(0, Math.min(1.0, (bell * 0.85 + ripple) * simEnvelope));
+                this._waveBars[i].height = Math.max(
+                    WAVE_FLOOR_PX,
+                    Math.min(WAVE_PEAK_PX, Math.round(WAVE_FLOOR_PX + norm * 20)),
+                );
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _startProcessingWave() {
+        let phase = 0;
+        this._waveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+            if (this._state !== 'processing')
+                return GLib.SOURCE_REMOVE;
+            phase += 0.22;
+            const numBars = this._waveBars.length;
+            for (let i = 0; i < numBars; i++) {
+                const norm = Math.sin(phase + i * 0.45) * 0.5 + 0.5;
+                this._waveBars[i].height = WAVE_FLOOR_PX + Math.round(norm * 4);
+            }
             return GLib.SOURCE_CONTINUE;
         });
     }
@@ -1368,7 +1396,7 @@ export default class NaradExtension extends Extension {
         }
         this._anchor = null;
         this._pill = null;
-        this._stopBtn = null;
-        this._discardBtn = null;
+        this._waveBars = [];
+        this._wave = null;
     }
 }

@@ -1,7 +1,7 @@
 {
   "uuid": "narad@narad.dev",
   "name": "Narad",
-  "description": "Floating Quiet Precision dictation HUD for Narad (D-Bus driven)",
+  "description": "Minimalist 16-band frequency response floating HUD for Narad (Libadwaita dark)",
   "shell-version": ["50"],
   "session-modes": ["user"],
   "url": "https://narad.dev"

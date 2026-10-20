@@ -18,13 +18,13 @@ Narad is a **local, universal voice-to-text** tool: speak anywhere on the deskto
 
 ## Positioning
 
-Everything runs on-device. The only network use is an explicit, user-initiated model download. The primary product chrome is a **Raycast-style floating companion pill HUD** (Libadwaita dark + Adwaita Blue), with a quiet Tauri CSD dashboard as archive/control room; most usage never opens the dashboard.
+Everything runs on-device. The only network use is an explicit, user-initiated model download. The primary product chrome is a **minimalist floating audio-frequency waveform HUD** (Libadwaita dark + Adwaita Blue), with a quiet Tauri CSD dashboard as archive/control room; most usage never opens the dashboard.
 
 ## Surface decision (2026-10-18)
 
 - **Behavior authority:** `docs/REQUIREMENTS.md` and `docs/DESIGN.md`. Phase order: `docs/ROADMAP.md`.
-- **Visual authority:** Libadwaita dark tokens (`--bg: oklch(21% 0.01 72)`, `--surface: oklch(24.5% 0.01 72)`), Adwaita Blue accent (`oklch(70% 0.125 250)` / sRGB `#3584e4`), bundled offline IBM Plex typography, and the ~28px circular anchor plus Raycast-style companion pill HUD (`brand-spec.md`, `DESIGN-HANDOFF.md`, `DESIGN-MANIFEST.json`, and ADR-006).
-- **Chosen floating surface:** Compact ~28px circular anchor + Raycast-style companion waveform HUD pill while active. Adwaita Blue accent, warm charcoal, bundled IBM Plex Sans & IBM Plex Mono. No glow, no glass, 1px planar rules.
+- **Visual authority:** Libadwaita dark tokens (`--bg: oklch(21% 0.01 72)`, `--surface: oklch(24.5% 0.01 72)`), Adwaita Blue accent (`oklch(70% 0.125 250)` / sRGB `#3584e4`), bundled offline IBM Plex typography, and the ~28px circular anchor expanding into a ~140px × 36px 16-band vocal frequency capsule (`brand-spec.md`, `DESIGN-HANDOFF.md`, ADR-006, ADR-0011).
+- **Chosen floating surface:** Compact ~28px circular anchor expanding into an ultra-minimalist ~140px × 36px audio-frequency waveform capsule while active (zero text, zero buttons, zero timer). Adwaita Blue accent, warm charcoal. No glow, no glass, 1px planar rules. Text is emitted directly at the cursor via IBus.
 - **Impeccable:** Operate mode. `shape` only before a new phase surface. `distill`, `critique`, and `audit` after that surface reads live data. Do not run `bolder`, `delight`, or `overdrive`.
 
 ## Operating Context
@@ -37,7 +37,7 @@ Everything runs on-device. The only network use is an explicit, user-initiated m
 
 - Local-only; near-zero idle CPU; memory bounded and user-controllable.
 - Hold vs tap dictation; Esc cancels; clipboard fallback when no text field focused.
-- Floating HUD states: idle (anchor); listening (Adwaita Blue + waveform companion pill); processing; inserted/copied/cancelled/error outcome pills.
+- Floating HUD states: idle (compact 28px anchor); listening (expanded 140px 16-band vocal frequency response waveform); processing (gentle wave pulse); inserted/copied/cancelled/error outcome pulse. Zero text clutter.
 - Dashboard is the archive and control room. Phase 2 shows History, Stats, and Settings. Models waits for Phase 3. The cleanup mode editor waits for Phase 4.
 
 ## Brand Commitments

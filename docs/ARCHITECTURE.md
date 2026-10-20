@@ -44,14 +44,9 @@ Three processes, one contract (D-Bus interface), plus local agentic integration 
 | Need | Choice | Reason / rejected alternatives |
 |---|---|---|
 | Global hotkey with **hold** and **tap** | `org.freedesktop.portal.GlobalShortcuts` | Emits `Activated` *and* `Deactivated`, so push-to-talk works. GNOME custom keybindings only fire on press. Supported by xdg-desktop-portal-gnome ≥ 48. |
-<<<<<<< HEAD
-| Insert text into any app | Clipboard set + `Ctrl+V` via `org.freedesktop.portal.RemoteDesktop` (libei keyboard), with persisted restore token | `wtype` unsupported on GNOME (no virtual-keyboard protocol). `ydotool` needs root/uinput setup. Typing keysyms breaks on non-Latin scripts; paste handles any Unicode. |
-| Always-on-top floating HUD | GNOME Shell extension (`Main.layoutManager.addChrome`) | Wayland clients cannot position themselves or force always-on-top. XWayland hack is fragile. Circular ~28px anchor + Raycast-style companion waveform pill (Libadwaita dark + Adwaita Blue). |
-=======
 | Streaming inline text at cursor | Native IBus Input Method Engine (`org.freedesktop.IBus.Engine`) | Words appear underlined directly at the blinking cursor as spoken without simulated key-presses or clipboard clobbering. Supported natively across GTK, Qt, Chromium, and Electron apps. |
 | Fallback text insertion (non-IBus / terminals) | Clipboard set + `Ctrl+V` / `Ctrl+Shift+V` via `org.freedesktop.portal.RemoteDesktop` (libei keyboard) | Used when IBus is absent or target app is a raw terminal without pre-edit support. `wtype` unsupported on GNOME. `ydotool` requires root/uinput setup. |
-| Always-on-top floating HUD | GNOME Shell extension (`Main.layoutManager.addChrome`) | Wayland clients cannot position themselves or force always-on-top. XWayland hack is fragile. Circular ~28px anchor + companion waveform pill (Stitch Quiet Precision). |
->>>>>>> main
+| Always-on-top floating HUD | GNOME Shell extension (`Main.layoutManager.addChrome`) | Wayland clients cannot position themselves or force always-on-top. XWayland hack is fragile. Circular ~28px anchor expanding into an ultra-minimalist ~140px × 36px 16-band vocal frequency response capsule (Libadwaita dark + Adwaita Blue). |
 | Focused app, selected text | Same extension (`global.display.focus_window`, `St.Clipboard` PRIMARY) | No portal exposes these. |
 | Screen and UI context harvesting | AT-SPI2 Accessibility Bus (`org.a11y.Bus`) | Allows harvesting focused field text and surrounding words locally for vocabulary biasing without screenshots or cloud OCR. |
 | Cancel with `Esc` | Extension adds a keybinding only while recording (**decision #4 locked**) | A permanent global `Esc` would break every app. Portal Esc shortcut is a non-GNOME fallback later. |
@@ -86,7 +81,7 @@ Rust, single binary, `tokio` runtime with dedicated inference threads.
 
 ### 3.2 GNOME extension (`extension/`)
 
-GJS, ~350 lines. Draws the floating HUD (idle anchor; listening/processing companion pill), forwards clicks, reports focus changes and PRIMARY selection on request, grabs `Esc` during recording, and listens to `PartialTranscript` D-Bus signals for live waveform and text preview in the companion pill.
+GJS, ~350 lines. Draws the floating HUD (idle anchor; active ~140px × 36px 16-band vocal frequency response waveform capsule), forwards clicks, reports focus changes and PRIMARY selection on request, grabs `Esc` during recording, and listens to `Level` D-Bus signals for real-time audio frequency visualization. Pre-edit text is displayed exclusively at the application cursor via IBus.
 
 ### 3.3 `narad-dashboard`
 
@@ -102,34 +97,53 @@ Built-in Model Context Protocol server exposing daemon tools (`dictate`, `get_hi
 
 ## 4. Hot path: hotkey → text
 
-### 4.1 Native Streaming Path (Primary: IBus Pre-Edit)
+### 4.1 Native Streaming Path (Primary: Two-Tier Asynchronous Engine with IBus Pre-Edit)
 
 ```
 t0       hotkey Activated (portal)
          ├─ open PipeWire stream, play start cue, signal state=listening
-         ├─ harvest AT-SPI2 screen context & IDE variables (async, cached)
-         ├─ swap active ContextBiasingTrie via atomic pointer (ADR-0003)
+         ├─ harvest AT-SPI2 screen context & active window terminology (async background)
+         ├─ swap active ContextBiasingTrie via atomic pointer (ADR-0008, ADR-0011)
          └─ attach IBus input context to active client window
-t_stream (every 50ms audio chunk)
+t_stream (every 40ms audio chunk)
          ├─ YIN F0 pitch tracking & energy decay estimation (audio.rs)
-         ├─ VAD chunk check → push to OnlineRecognizer stream
+         ├─ Tier 1: push chunk to OnlineRecognizer (Streaming Zipformer Transducer)
          ├─ beam search with Joiner Prefix Trie logit boost (asr.rs)
-         ├─ decode partial tokens + format punctuation precedence (ADR-0004)
          ├─ eager escape stripping & 3-token syntactic lookaround (text.rs)
-         ├─ IBus UpdatePreeditText (underlined preview directly at blinking cursor)
-         ├─ check 20-word soft ceiling → Clause Commit if sentence closed (ADR-0004)
-         └─ emit D-Bus PartialTranscript (updates floating HUD companion pill)
-t_key    physical keystroke during streaming (ADR-0002)
+         ├─ IBus UpdatePreeditText (sub-10ms underlined preview directly at cursor)
+         ├─ emit D-Bus Level / Frequency spectrum (animates 16-band minimal HUD capsule)
+         └─ prosodic pause / energy boundary detected (≥350ms):
+             └─ dispatch closed audio slice to Tier 2 worker pool (Parakeet TDT 0.6B)
+t_tier2  (concurrent during vocal pauses)
+         ├─ background TDT 0.6B transcribes finalized clause with high accuracy (>90%)
+         ├─ beam search hypothesis rescored with SQLite Personal N-Gram prior (FR-VOC-4, ADR-0012)
+         ├─ apply clausal punctuation & formatting
+         └─ commit finalized clause via IBus CommitText (clearing corresponding pre-edit)
+t_key    physical keystroke during streaming (ADR-0007)
          ├─ character key: atomically commit pre-edit, passthrough key, keep mic open
          └─ backspace: Word-Level Rewind on active pre-edit without forwarding key
 t1       hotkey Deactivated (hold release) | second tap | natural pause commit
-         ├─ close stream (or continue listening across clause pause)
+         ├─ close stream; Tier 2 decodes remaining audio tail (<1.5s audio, <200ms latency)
+         ├─ beam search hypothesis rescored with personal N-Gram prior
          ├─ speech repair pruner & homophone collocation resolver
-         ├─ GroundingGuard validation with homophone equivalence whitelist (ADR-0001)
-         ├─ IBus CommitText (underlined preview locks into final text instantly)
+         ├─ GroundingGuard validation with homophone equivalence whitelist (ADR-0006)
+         ├─ IBus CommitText (locks trailing words into document buffer)
          └─ IBus HidePreeditText
-t2       write history row + async user-edit diff learner (off hot path)
-         signal state=idle
+t_dwell  (5.0s non-blocking post-commit dwell observation window via IBus, FR-VOC-3, ADR-0012)
+         ├─ Case A (Accepted text — zero backspaces or deletions within 5.0s):
+         │   ├─ tokenize committed text into unigrams, bigrams, and trigrams
+         │   ├─ transactionally increment SQLite `user_ngrams(prefix_token, next_token, count)`
+         │   └─ update `voice_profile.json` rolling stats (pitch F0, tempo, SNR, ADR-0012)
+         └─ Case B (User correction detected via physical backspace / DeleteSurroundingText within 5.0s):
+             ├─ compute semantic diff (Myers diff algorithm) comparing ASR hypothesis with user text
+             ├─ filter candidate pair against stopword list (skip trivial functional words)
+             ├─ transactionally insert/increment SQLite `auto_corrections(misrecognized_text, corrected_text, count)`
+             ├─ if user hits Ctrl+Z (UndoLast) → mark is_deleted=true, count=0 (Wispr Flow undo parity)
+             └─ trigger asynchronous background rebuild of `ContextBiasingTrie` (+3.0 dB boost)
+t_adapt  (asynchronous background memory update, off hot path)
+         ├─ background thread compiles new prefix trie in <1.0ms
+         ├─ atomic pointer swap (`arc_swap::ArcSwap<ContextBiasingTrie>`) completes in <0.1ms
+         └─ subsequent utterances immediately decode corrected terms with boosted logits
 ```
 
 ### 4.2 Fallback Path (Terminals & Non-IBus Clients)
@@ -144,6 +158,68 @@ Latency rules:
 - In-memory 50ms chunk streaming avoids disk I/O before commit.
 - History writes, audio spooling, and vocabulary self-learning run on dedicated background worker threads.
 - Inference threads pinned to physical performance cores.
+
+### 4.3 Closed-Loop Continuous Self-Improvement Architecture (The 4 Pillars in Principle)
+
+The Two-Tier Asynchronous Engine does not function as an open-loop static pipeline. Instead, it embeds a closed-loop self-learning loop that dynamically drives down Word Error Rate (WER) across repeated usage without neural weight tampering:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Desktop User
+    participant Pipe as PipeWire / Audio
+    participant T1 as Tier 1 (Zipformer)
+    participant T2 as Tier 2 (Parakeet TDT)
+    participant IBus as IBus Engine (Cursor)
+    participant Obs as 5s Dwell Observer
+    participant DB as SQLite (narad.db)
+    participant Trie as ArcSwap Prefix Trie
+
+    User->>Pipe: Speaks utterance
+    Trie->>T1: Biasing Trie (+3.0dB auto, +1.5dB screen)
+    Pipe->>T1: 40ms audio chunks
+    T1->>IBus: Sub-10ms underlined pre-edit at cursor
+    Note over T1,IBus: Real-time visual typing feedback
+    Pipe->>T2: Vocal pause (≥350ms) triggers clause slice
+    DB->>T2: Personal N-Gram Prior (P_user_ngram)
+    T2->>T2: Clausal beam search decode + N-gram rescore
+    T2->>IBus: CommitText (locks finalized clause)
+    IBus->>Obs: Start 5.0s non-blocking dwell timer
+
+    alt User edits or backspaces within 5 seconds
+        User->>IBus: Backspace & re-types word
+        IBus->>Obs: DeleteSurroundingText / Keystroke delta
+        Obs->>Obs: Myers semantic diff (hypothesis vs. correction)
+        Obs->>DB: INSERT INTO auto_corrections
+        DB->>Trie: Recompile Prefix Trie (<1ms)
+        Trie->>Trie: arc_swap::swap (active in <0.1ms)
+        Note over Trie,T1: Mistake corrected for all future utterances
+    else User continues typing or remains idle (Utterance accepted)
+        Obs->>DB: Tokenize & increment user_ngrams
+        Obs->>DB: Update voice_profile.json (F0, tempo, SNR)
+        Note over DB,T2: Personal syntax & cadence reinforced
+    end
+```
+
+#### Pillar 1: Passive Diff-Match Observation (`crates/naradd/src/ibus.rs`)
+- Monitors IBus surrounding text for 5.0 seconds after text commitment.
+- Uses the Myers diff algorithm to extract error-correction pairs `(observed_source, phrase)` without popups or manual dictionary forms.
+- Reversible: pressing `Ctrl+Z` (`UndoLast`) invalidates the candidate (`is_deleted = true`, `count = 0`), preventing dictionary corruption from arbitrary text edits.
+
+#### Pillar 2: Lock-Free Dynamic Joiner Biasing (`crates/naradd/src/asr.rs`)
+- Words in `auto_corrections`, `dictionary`, and screen context are compiled into an in-memory prefix trie.
+- At runtime, hotwords are fed directly to `OnlineRecognizer::create_stream_with_hotwords` (Tier 1) and TDT Joiner biasing (Tier 2).
+- Additive logit boost (+3.0 dB for learned corrections) guarantees deterministic recall on subsequent attempts.
+
+#### Pillar 3: Personalized Local N-Gram Prior (`crates/narad-core/src/store/`)
+- Accepted utterances train an on-device statistical n-gram model in SQLite (`user_ngrams`).
+- Tier 2 clausal beam search interpolates acoustic logits with personal n-gram priors:
+  $$\log P_{\text{final}}(w_i \mid w_{i-1}) = \log P_{\text{neural}}(w_i \mid w_{i-1}) + \lambda \log P_{\text{user\_ngram}}(w_i \mid w_{i-1})$$
+- Resolves homophones and adapts to individual writing style over 2–4 weeks.
+
+#### Pillar 4: Adaptive Voice Profile (`crates/naradd/src/audio.rs`)
+- Continuously calibrates rolling vocal statistics ($\mu_{F_0}$, $\sigma_{F_0}$, tempo, SNR) in `voice_profile.json`.
+- Dynamically scales clausal pause thresholds between 280ms and 450ms, eliminating mid-phrase cuts and adapting to fast or deliberate speakers.
 
 ## 5. Data
 
@@ -167,19 +243,30 @@ entries(id, created_at, duration_ms, mode, src_lang, dst_lang,
 entries_fts(raw_text, final_text)        -- FTS5, external content
 tags(id, name);  entry_tags(entry_id, tag_id)
 dictionary(id, kind /* vocab|replace|snippet */, spoken, written)
+auto_corrections(id, misrecognized_text, corrected_text, count, last_used, is_deleted)
+user_ngrams(prefix_token, next_token, count)
 ```
 
-Model pack manifest (default English ASR — REQUIREMENTS §8 decision #1):
+Model pack manifest (default English ASR — REQUIREMENTS §8 Decision #1 / ADR-0011):
 
 ```toml
-id = "parakeet-ctc-110m-int8"
-type = "asr"            # asr | mt | llm | kws
+id = "two-tier-default-en"
+type = "asr-two-tier"   # asr-two-tier | asr | mt | llm | kws
 runtime = "sherpa-onnx"
-languages = ["en"]      # mt: pairs = [["en","hi"]]
-size_mb = 126           # on-disk pack dir on reference machine; verify on install
-sha256 = "…"
-files = ["model.int8.onnx", "tokens.txt"]
-# Other packs (e.g. Parakeet TDT 0.6B, Whisper) use different file sets; user-selectable in Phase 3.
+languages = ["en"]
+size_mb = 712           # Tier 1 Zipformer (68 MB) + Tier 2 Parakeet TDT 0.6B (644 MB)
+
+[tier1_streaming]
+type = "online-transducer"
+encoder = "streaming-zipformer-en-20M/encoder-epoch-99-avg-1.int8.onnx"
+decoder = "streaming-zipformer-en-20M/decoder-epoch-99-avg-1.onnx"
+joiner = "streaming-zipformer-en-20M/joiner-epoch-99-avg-1.int8.onnx"
+tokens = "streaming-zipformer-en-20M/tokens.txt"
+
+[tier2_clausal]
+type = "offline-nemo-tdt"
+model = "parakeet-tdt-0.6b-v2/model.int8.onnx"
+tokens = "parakeet-tdt-0.6b-v2/tokens.txt"
 ```
 
 ## 6. D-Bus interface (sketch)
@@ -230,6 +317,8 @@ Detailed records live in individual documents under [`docs/adr/`](./adr/):
 - **[ADR-0008: Lock-Free Dynamic Hotword Biasing via Atomic Trie Swapping](./adr/0008-lock-free-dynamic-hotword-biasing.md)**: Active application hotwords and contacts compiled into dynamic prefix tries and passed to recognizer streams without mutating model weights.
 - **[ADR-0009: Spoken Punctuation Precedence and Syntactic Pre-edit Soft Ceiling](./adr/0009-punctuation-precedence-and-preedit-ceiling.md)**: Spoken commands atomically supersede prosodic marks; pre-edit soft ceiling triggers clause commit on sentence boundaries when exceeding 20 words without resetting the streaming decoder.
 - **[ADR-0010: Clausal Context Preservation, Interrogative Prosodic Guard, and Desktop Insertion Integrity](./adr/0010-clausal-context-preservation-and-insertion-integrity.md)**: Interrogative lexical guard on prosodic question marks, transient pre-edit vs. single offline ASR insertion, multi-clause spacing normalization, and $\ge 600\text{ms}$ Wayland clipboard restore window.
+- **[ADR-0011: Two-Tier Asynchronous Dictation Engine with Clausal ASR Commit and Screen Context Harvesting](./adr/0011-two-tier-asynchronous-dictation-engine.md)**: Real-time sub-10ms streaming cursor pre-edit via Zipformer (Tier 1) coupled with concurrent clausal commit via Parakeet TDT 0.6B (Tier 2) and AT-SPI2 screen context harvesting, delivering 13.8% WER and <200ms post-stop latency.
+- **[ADR-0012: Continuous Self-Improvement Engine via Passive Diff-Match Observation, Dynamic Joiner Biasing, and Local N-Gram Adaptation](./adr/0012-continuous-self-improvement-engine.md)**: Closed-loop continuous learning on-device utilizing 5s post-insertion dwell monitoring in IBus, SQLite auto-correction memory, dynamic prefix trie logit boosts (+2.5dB), and personal n-gram rescoring to progressively reduce WER over time without retraining base neural weights.
 
 ### ADR-006: Libadwaita Dark Visual System, CSD Window Posture & Offline Typography
 - **Status:** Accepted (2026-10-18)

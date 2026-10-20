@@ -5,8 +5,8 @@ Canonical domain vocabulary for the Narad voice-to-text stack across the daemon,
 ## Desktop & UI Surfaces
 
 **Floating HUD**:
-Raycast-style floating companion pill overlay rendered by GNOME Shell, displaying mic states, waveform bars, elapsed time, mode, and insertion feedback.
-_Avoid_: Floating capsule, floating dot, floating indicator, status bar widget
+Minimalist audio-frequency waveform capsule rendered on the active monitor, visualizing live vocal frequency dynamics and recording state with zero textual or button clutter.
+_Avoid_: Transcription HUD, Raycast HUD, status pill, verbose HUD, floating indicator
 
 **Libadwaita Dark Window**:
 Desktop window canvas adhering to GNOME Libadwaita dark styling, 1px planar rules, warm charcoal neutrals (`--bg: oklch(21% 0.01 72)`, `--surface: oklch(24.5% 0.01 72)`), with no decorative glows or neon.
@@ -93,8 +93,20 @@ A threshold (soft ceiling of ~20 words / 120 characters) at which completed sent
 _Avoid_: Buffer limit, max preedit, decoder reset boundary
 
 **Transient Pre-edit**:
-The temporary, uncommitted visual draft rendered with an underline at the cursor (or in the floating HUD) during active speech. In standard dictation, it provides real-time visual feedback without issuing permanent clipboard paste chords until utterance completion.
-_Avoid_: Draft text, temporary paste, uncommitted payload
+The temporary, uncommitted visual draft rendered with an underline at the cursor during active speech, providing instant visual feedback without issuing permanent clipboard paste chords until utterance completion.
+_Avoid_: Draft text, temporary paste, uncommitted payload, floating HUD text
+
+**Two-Tier Asynchronous Engine**:
+Speech architecture coupling a sub-10ms streaming transducer (Tier 1) for live visual cursor pre-edit with a concurrent high-capacity clausal transducer (Tier 2) for final grounded text insertion.
+_Avoid_: Hybrid ASR, two-stage decoder, dual-model pipeline
+
+**Clausal Commit Pipeline**:
+Asynchronous chunking of active speech into prosodic clauses processed concurrently during vocal pauses, eliminating post-speech transcription wait.
+_Avoid_: Mid-utterance batching, chunked offline ASR, pause decoder
+
+**Screen Context Harvesting**:
+Background extraction of on-screen UI text, accessible document trees, and recent window labels to dynamically bias speech recognition towards visible terms.
+_Avoid_: Screen scraping, OCR spying, window context crawling
 
 **Clipboard Restoration Safety Window**:
 The asynchronous dwell time ($\ge 600\text{ ms}$) between sending a synthetic desktop paste chord and restoring the user's prior clipboard, ensuring the focused application has finished reading the Wayland data offer.
@@ -123,3 +135,15 @@ _Avoid_: Hotword list, keyword booster
 **Energy Decay Fallback**:
 An acoustic heuristic that uses short-time log energy slope ($\frac{dE}{dt} < -0.15\text{ dB/ms}$) and extended silence pause to infer terminal sentence punctuation when pitch harmonics are unvoiced or degraded by noise.
 _Avoid_: Energy VAD, silence punctuation
+
+**Passive Error Observation**:
+Non-blocking monitoring of surrounding text at the cursor for five seconds following text insertion to detect user backspaces and manual edits without interrupting typing.
+_Avoid_: Edit snooping, keylogging, correction popup
+
+**Personal N-Gram Prior**:
+An on-device statistical token transition model trained incrementally from accepted utterances in SQLite, interpolated with neural beam search to adapt to personal syntax and idioms.
+_Avoid_: Custom language model, user fine-tuning, neural adapter
+
+**Adaptive Voice Profile**:
+A rolling statistical record of vocal pitch distribution, speech tempo, and ambient noise floor used to dynamically calibrate clausal pause cuts and VAD sensitivity for the speaker.
+_Avoid_: Speaker model, voice print, biometric profile

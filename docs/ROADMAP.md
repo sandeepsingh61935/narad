@@ -28,7 +28,7 @@ Throwaway-quality code proving the four risky pieces on the reference machine.
 3. GNOME extension: draggable always-on-top floating HUD (idle anchor + listening companion pill), toggles state over D-Bus.
 4. sherpa-onnx benchmark: Parakeet 0.6B int8, Parakeet 110M, Moonshine base, Whisper small on 3 s / 5 s / 10 s clips.
 
-**Exit:** measured decode numbers in `spikes/asr-bench/RESULTS.md`; default ASR = `parakeet-ctc-110m-int8` (decision #1); Esc = extension temporary grab (decision #4). **NFR-P-1** measured (PASS): hotkey press → listening median **0.608 ms** / max **0.653 ms** on i5-8250U (`spikes/hotkeys/RESULTS.md`).
+**Exit:** measured decode numbers in `spikes/asr-bench/RESULTS.md`; default ASR initially `parakeet-ctc-110m-int8` (decision #1, superseded by ADR-0011 Two-Tier Engine); Esc = extension temporary grab (decision #4). **NFR-P-1** measured (PASS): hotkey press → listening median **0.608 ms** / max **0.653 ms** on i5-8250U (`spikes/hotkeys/RESULTS.md`).
 
 ## Phase 1 — MVP (core loop)
 
@@ -53,7 +53,10 @@ Daemon + hotkey (hold/tap) + floating HUD + record + VAD + ASR + paste insert + 
 - Paste-last, undo-last (FR-INS-4/5)
 - Voice commands, dictionary, replacements, code dictation (FR-TXT-1..4)
 - Contextual symbol protection, eager escape, speech repairs, homophone collocations, punctuation precedence (FR-TXT-9..12)
-- Acoustic prosody auto-punctuation (FR-AUD-7), Prefix Trie Joiner biasing (FR-ASR-9)
+- Acoustic prosody auto-punctuation (FR-AUD-7), Adaptive voice profile & acoustic centroid (FR-AUD-8)
+- Dynamic Prefix Trie Joiner biasing (FR-ASR-9), On-screen vocabulary harvesting (FR-CTX-4)
+- Closed-loop auto-learning dictionary via 5s dwell diff observation (FR-VOC-3)
+- Personalized local N-gram language prior in SQLite (FR-VOC-4)
 - Dual-buffer simultaneous typing, Word-Level Rewind, syntactic pre-edit ceiling (FR-INS-9/10)
 - Auto-stop, max duration, mic picker, noise suppression (FR-AUD-3/4/5)
 - App context recording (FR-CTX-1)
@@ -72,9 +75,9 @@ Daemon + hotkey (hold/tap) + floating HUD + record + VAD + ASR + paste insert + 
 - Multiple ASR packs, language auto-detect (FR-ASR-3/4)
 - Translation packs A → B (FR-TXT-5)
 - First-run benchmark + recommendation, idle unloading (FR-MDL-4/5)
-- HUD companion mode/language (FR-DOT-5), CLI models (FR-CLI-4)
+- CLI models (FR-CLI-4)
 
-**UI in this phase:** Models page and the first-run benchmark. The catalog lists installed packs and measured latency on this machine. Decision #1 stays the default (`parakeet-ctc-110m-int8`). Decision #2 (translation runtime) is settled in REQUIREMENTS §8 before a translation row is shown.
+**UI in this phase:** Models page and the first-run benchmark. The catalog lists installed packs and measured latency on this machine. Decision #1 default is Two-Tier Engine (Zipformer + Parakeet TDT 0.6B per ADR-0011). Decision #2 (translation runtime) is settled in REQUIREMENTS §8 before a translation row is shown.
 
 **Impeccable:** `shape` the catalog once, against FR-MDL, before implementation. Then the three beats. `clarify` and `harden` for download, verify, failed, and active.
 

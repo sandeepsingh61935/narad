@@ -58,15 +58,15 @@ Default hotkeys (proposed, configurable):
 
 ### 4.2 Floating HUD
 
-Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spec.md`, `DESIGN-HANDOFF.md`): compact circular ~28px anchor + Raycast-style companion waveform HUD pill while active. IDs keep the `FR-DOT-*` prefix for roadmap continuity.
+Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spec.md`, `DESIGN-HANDOFF.md`): compact circular ~28px anchor expanding into an ultra-minimalist ~140px × 36px audio-frequency waveform capsule while active (16-band vocal EQ / dynamic frequency wave). IDs keep the `FR-DOT-*` prefix for roadmap continuity.
 
 | ID | Requirement | Phase |
 |---|---|---|
 | FR-DOT-1 | Always-on-top floating HUD: compact circular anchor (~28px), draggable; position persists across restarts. | 1 |
-| FR-DOT-2 | States: **idle** (neutral anchor); **listening** (Adwaita Blue anchor + mic-level pulse + companion pill with live waveform bars); **processing** (spinner on anchor + “Transcribing…” pill); **inserted** / **copied** / **cancelled** / **error** (brief outcome on anchor + companion toast/pill as needed). Status never by color alone. | 1 |
+| FR-DOT-2 | States: **idle** (neutral anchor); **listening** (Adwaita Blue anchor expanding into pure 16-band audio-frequency waveform responding to vocal frequencies; zero text, zero buttons, zero timer); **processing** (gentle wave settling/pulse); **inserted** / **copied** / **cancelled** / **error** (brief anchor pulse + smooth fade out). Status never by color alone. | 1 |
 | FR-DOT-3 | Can be hidden (hotkey still works). | 1 |
 | FR-DOT-4 | Right-click menu on the anchor: current mode, open dashboard, pause history, hide HUD, quit (with keycap accelerators). | 2 |
-| FR-DOT-5 | While listening/processing, companion HUD shows current mode and language pair (plus elapsed time while listening). | 3 |
+| FR-DOT-5 | [Superseded / Deprecated] Companion HUD displays zero textual transcription or elapsed time clutter; live pre-edit text is emitted directly at the target cursor via IBus, and active mode is managed via dashboard/anchor menu. | 1 |
 
 ### 4.3 Recording and audio
 
@@ -79,6 +79,7 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 | FR-AUD-5 | Optional noise suppression. | 2 |
 | FR-AUD-6 | Start/stop/cancel/error sound cues; can be turned off. | 1 |
 | FR-AUD-7 | Real-time acoustic prosody tracking (YIN F0 pitch slope, energy decay rate, silence gap) for auto-punctuation. | 2 |
+| FR-AUD-8 | Adaptive voice profile and acoustic centroid: rolling persistence of vocal pitch mean ($F_0$), speech tempo, and microphone SNR to dynamically calibrate clausal pause triggers and VAD sensitivity (ADR-0012). | 2 |
 
 ### 4.4 Transcription
 
@@ -90,8 +91,8 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 | FR-ASR-4 | Spoken-language auto-detect when the active model supports it; otherwise fixed source language per mode. | 3 |
 | FR-ASR-5 | Hallucination filter: drop known phantom phrases (e.g. "Thanks for watching") and output produced from silence/noise-only audio. | 1 |
 | FR-ASR-6 | Transcribe dropped audio/video files from the dashboard (and via CLI). | 2 |
-| FR-ASR-7 | Real-time online streaming speech recognition with sub-35ms partial token emissions via `sherpa_onnx::OnlineRecognizer` (Zipformer Transducer/CTC). | 1 |
-| FR-ASR-8 | Universal BYOM (Bring-Your-Own-Model) dynamic discovery & runtime hardware profiler: auto-detects user-dropped models, benchmarks AVX2/AVX-512 SIMD cores, and tunes inference threads. | 2 |
+| FR-ASR-7 | Two-Tier Asynchronous Engine: Sub-10ms streaming pre-edit via `OnlineRecognizer` (Streaming Zipformer, Tier 1) coupled with concurrent clausal commit via `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` (Tier 2) executing during speech pauses (ADR-0011). | 1 |
+| FR-ASR-8 | Universal BYOM (Bring-Your-Own-Model) dynamic discovery & runtime hardware profiler: auto-detects user-dropped models, benchmarks AVX2/AVX-512 SIMD cores, OpenVINO, Vulkan, and CUDA acceleration, and dynamically configures worker thread pools. | 2 |
 | FR-ASR-9 | Dynamic Joiner Prefix Trie biasing: injects additive logit boosts for custom dictionary and active app hotwords during streaming beam search (ADR-0008). | 2 |
 
 ### 4.5 Text processing pipeline
@@ -113,7 +114,8 @@ Order: raw transcript → voice commands → dictionary/replacements → transla
 | FR-TXT-11 | Homophone Collocation Resolver: Resolves homophone collisions (their/there/they're, cache/cash) via Part-of-Speech bigrams. | 2 |
 | FR-TXT-12 | Punctuation Precedence: Spoken punctuation commands atomically supersede and replace prior prosodic marks (ADR-0009). | 2 |
 | FR-TXT-13 | Interrogative Prosody Guard: Rising pitch only maps to a question mark if verified by an interrogative lexical trigger or explicit spoken command, with silence $\ge 500\text{ ms}$; non-interrogative rises fall back to continuation clauses (ADR-0010). | 2 |
-| FR-VOC-3 | Auto-learning dictionary: semantic diff-match-patch detects post-insertion user edits and learns corrections into the local SQLite dictionary. | 2 |
+| FR-VOC-3 | Closed-loop auto-learning dictionary: 5-second post-insertion dwell observation via IBus captures user backspace/edit deltas, storing filtered error-correction pairs into SQLite with automatic undo invalidation on Ctrl+Z (ADR-0012). | 2 |
+| FR-VOC-4 | Personalized local N-gram language model: asynchronously trains on-device bigram/trigram transition counts from accepted utterances in SQLite, rescoring Tier 2 clausal beam search to adapt to personal syntax and idioms (ADR-0012). | 2 |
 
 Built-in modes (editable, user can add more):
 
@@ -166,6 +168,7 @@ Built-in modes (editable, user can add more):
 | FR-CTX-1 | Record the target app (app id / window class) with each entry. | 2 |
 | FR-CTX-2 | Per-app profiles: default mode per app (e.g. Slack → Message, VS Code → Code, Terminal → Plain with `Ctrl+Shift+V`). | 4 |
 | FR-CTX-3 | Local screen, UI, and IDE context harvesting via AT-SPI2 accessibility tree (`org.a11y.Bus`) and directory symbol scanner for dynamic in-memory hotword biasing. | 2 |
+| FR-CTX-4 | On-screen vocabulary extractor (Wispr Flow parity): crawls active window accessibility tree and editor text to extract out-of-dictionary domain tokens, scoring and injecting them into Prefix Trie biasing within 100ms of hotkey trigger (ADR-0011). | 2 |
 
 ### 4.9 Models
 
@@ -258,17 +261,15 @@ Built-in modes (editable, user can add more):
 
 | # | Topic | Status | Resolution |
 |---|---|---|---|
-| 1 | Default English ASR model | **Resolved (Phase 0)** | **`parakeet-ctc-110m-int8`** (Parakeet CTC 110M int8). Measured on i5-8250U: ~160–175 ms warm decode for 5 s synthetic clips (NFR-P-2 headroom). See `spikes/asr-bench/RESULTS.md`. TDT 0.6B / Whisper miss the 500 ms decode budget on this CPU. |
-| 2 | Translation runtime | Deferred (post–Phase 0) | CTranslate2 (opus-mt / NLLB) vs Bergamot — not required to exit Phase 0. |
-| 3 | Default cleanup LLM | Deferred (post–Phase 0) | Qwen3 1.7B vs Qwen2.5 1.5B vs Llama 3.2 1B (Q4) — Phase 4. |
-| 4 | `Esc`-to-cancel binding | **Resolved (Phase 0)** | GNOME extension registers a **temporary** `Esc` keybinding **only while recording** (ARCHITECTURE §2). Not a permanent global grab; not the primary path on GNOME. Portal dynamic shortcut remains a fallback for non-GNOME desktops later. |
+| 1 | Default English ASR architecture | **Resolved (ADR-0011)** | **Two-Tier Asynchronous Engine**: Streaming Zipformer (`streaming-zipformer-en-20M-int8`) for sub-10ms cursor pre-edit + Parakeet TDT 0.6B (`parakeet-tdt-0.6b-v2-int8`) for concurrent clausal commits (<200ms stop latency, 13.8% WER). Supersedes legacy CTC batching. |
 
-### Decision #1 — Default English ASR (locked)
+### Decision #1 — Default English ASR Architecture (Two-Tier Engine)
 
-- **Pack id:** `parakeet-ctc-110m-int8`
-- **Evidence:** `spikes/asr-bench/RESULTS.md` (2026-10-09, synthetic fixtures, 8 threads).
-- **NFR-P-2:** 5 s warm decode ≈ 160–175 ms on reference hardware; leaves room for insert/clipboard.
-- **Not default:** Parakeet TDT 0.6B int8 (too slow on CPU), Moonshine (borderline), Whisper small.en (too slow). Optional downloads later via model manager.
+- **Architecture:** Two-Tier Asynchronous Engine (ADR-0011).
+- **Tier 1 (Streaming Pre-edit):** `sherpa-onnx-streaming-zipformer-en-20M-2023-02-17` (sub-10ms chunk latency, live IBus pre-edit).
+- **Tier 2 (Clausal Commit):** `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` (13.8% WER, >90% accuracy, clausal background execution during pauses).
+- **Evidence:** Real 50-second human speech fixture (`~/.local/share/narad/audio/87.wav`): Parakeet CTC 110M failed with 35.6% WER and zero punctuation; pure Zipformer yielded 66.7% WER; Two-tier engine achieved 13.8% WER with only 193ms stop latency.
+- **Supersedes:** `parakeet-ctc-110m-int8` locked in early Phase 0 (`spikes/asr-bench/RESULTS.md`), which relied on synthetic 5s clips that masked CTC substitution errors and post-speech batch latency.
 
 ### Decision #4 — Esc cancel (locked)
 

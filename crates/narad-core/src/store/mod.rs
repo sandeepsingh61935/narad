@@ -552,6 +552,30 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Spoken/written phrases from the `dictionary` table (Pillar 2 / FR-VOC-3).
+    pub fn list_dictionary_phrases(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT spoken, written FROM dictionary ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let spoken: String = row.get(0)?;
+                let written: String = row.get(1)?;
+                Ok((spoken, written))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len() * 2);
+        for (spoken, written) in rows {
+            if !spoken.is_empty() {
+                out.push(spoken);
+            }
+            if !written.is_empty() {
+                out.push(written);
+            }
+        }
+        Ok(out)
+    }
+
     /// Laplace-smoothed log P(next | prefix) with α = 0.01 (FR-VOC-4).
     ///
     /// `P = (c + α) / (c_prefix + α · V)` where `V` is `max(1, DISTINCT next_token)`.

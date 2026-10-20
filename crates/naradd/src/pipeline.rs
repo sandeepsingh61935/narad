@@ -117,6 +117,8 @@ struct PipelineInner {
     stream_reset_requested: AtomicBool,
     /// `$XDG_DATA_HOME/narad/audio`. Created on the first retained write.
     audio_dir: PathBuf,
+    /// Abort handle for the active 5s dwell expiry task (FR-VOC-3).
+    dwell_timer_abort: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// How often uptime retention runs after the startup pass (FR-HIS-7).
@@ -126,6 +128,16 @@ const RETENTION_PURGE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Clone)]
 pub struct PipelineHandle {
     inner: Arc<PipelineInner>,
+}
+
+impl Drop for PipelineInner {
+    fn drop(&mut self) {
+        if let Ok(slot) = self.dwell_timer_abort.get_mut() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl PipelineHandle {
@@ -205,6 +217,7 @@ impl PipelineHandle {
                 transcribing: AtomicBool::new(false),
                 stream_reset_requested: AtomicBool::new(false),
                 audio_dir,
+                dwell_timer_abort: Mutex::new(None),
             }),
         }
     }
@@ -376,21 +389,46 @@ impl PipelineHandle {
         keycode: u32,
         state: u32,
     ) -> crate::ibus::PhysicalKeyAction {
+        // Pre-edit commit replaces active_dwell; resolve the prior window first.
+        let may_commit_preedit = {
+            let eng = self.ibus_engine_state();
+            eng.is_preedit_active()
+                && (crate::ibus::is_printable_key(keyval)
+                    || keyval == crate::ibus::KEYVAL_RETURN
+                    || keyval == crate::ibus::KEYVAL_ENTER)
+        };
+        if may_commit_preedit {
+            if let Err(err) = self.on_dwell_expired(None) {
+                warn!(error = %err, "prior dwell end before preedit commit failed");
+            }
+        }
         if let Ok(mut engine) = self.inner.ibus_engine.lock() {
             let action = engine.handle_physical_key(keyval, keycode, state);
-            match &action {
-                crate::ibus::PhysicalKeyAction::CommittedPreeditAndPassThrough { ref committed_text } => {
+            let new_dwell_id = match &action {
+                crate::ibus::PhysicalKeyAction::CommittedPreeditAndPassThrough {
+                    ref committed_text,
+                } => {
                     if let Ok(mut st) = self.inner.state.lock() {
                         st.clausal_commits.push(committed_text.clone());
                     }
-                    self.inner.stream_reset_requested.store(true, Ordering::SeqCst);
+                    self.inner
+                        .stream_reset_requested
+                        .store(true, Ordering::SeqCst);
+                    engine.active_dwell.as_ref().map(|d| d.id)
                 }
-                crate::ibus::PhysicalKeyAction::WordRewind { ref remaining_preedit } => {
+                crate::ibus::PhysicalKeyAction::WordRewind {
+                    ref remaining_preedit,
+                } => {
                     let _ = remaining_preedit;
                     // Do not reset the stream on word rewind; the remaining pre-edit words in ibus_engine
                     // are preserved (ADR-0007).
+                    None
                 }
-                _ => {}
+                _ => None,
+            };
+            drop(engine);
+            if let Some(id) = new_dwell_id {
+                self.schedule_dwell_expiry(id);
             }
             action
         } else {
@@ -449,11 +487,20 @@ impl PipelineHandle {
         } else {
             raw_clean.clone()
         };
-        let committed = if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-            ibus.commit_text(&for_insert)
+        // End prior dwell (learn or accept) before CommitText replaces it.
+        if let Err(err) = self.on_dwell_expired(None) {
+            warn!(error = %err, "prior dwell end before commit_clause failed");
+        }
+        let (committed, dwell_id) = if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            let committed = ibus.commit_text(&for_insert);
+            let dwell_id = ibus.active_dwell.as_ref().map(|d| d.id);
+            (committed, dwell_id)
         } else {
-            for_insert.clone()
+            (for_insert.clone(), None)
         };
+        if let Some(id) = dwell_id {
+            self.schedule_dwell_expiry(id);
+        }
         let terminal = self.focused_is_terminal();
         insert::insert_text(&committed, terminal).await;
         if let Ok(mut st) = self.inner.state.lock() {
@@ -473,21 +520,26 @@ impl PipelineHandle {
 
     /// Default 350ms; prefers typed `VoiceProfile` tempo scaling, else JSON ms override.
     pub fn clausal_pause_threshold(&self) -> Duration {
-        if let Some(path) = audio::voice_profile_path() {
-            if path.is_file() {
-                let profile = audio::load_voice_profile(&path);
-                // Prefer explicit ms keys when present; otherwise tempo-derived clamp.
-                if let Some(ms) = self.read_voice_profile_pause_ms() {
-                    return Duration::from_millis(asr::resolve_clausal_pause_ms(Some(ms)));
-                }
-                return audio::clausal_pause_threshold(&profile);
+        let path = self.voice_profile_file_path();
+        if path.is_file() {
+            let profile = audio::load_voice_profile(&path);
+            if let Some(ms) = Self::read_voice_profile_pause_ms_at(&path) {
+                return Duration::from_millis(asr::resolve_clausal_pause_ms(Some(ms)));
             }
+            return audio::clausal_pause_threshold(&profile);
         }
         Duration::from_millis(asr::resolve_clausal_pause_ms(None))
     }
 
-    fn read_voice_profile_pause_ms(&self) -> Option<u64> {
-        let path = crate::paths::resolve_data_dir()?.join("voice_profile.json");
+    fn voice_profile_file_path(&self) -> PathBuf {
+        self.inner
+            .audio_dir
+            .parent()
+            .unwrap_or(self.inner.audio_dir.as_path())
+            .join("voice_profile.json")
+    }
+
+    fn read_voice_profile_pause_ms_at(path: &Path) -> Option<u64> {
         let raw = std::fs::read_to_string(path).ok()?;
         let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
         v.get("clausal_pause_ms")
@@ -1879,11 +1931,15 @@ impl PipelineHandle {
             pairs
         };
         if !pairs.is_empty() {
-            let _ = self.with_store(|store| {
+            if let Err(err) = self.with_store(|store| {
                 undo_dwell_corrections(store, &pairs)?;
                 Ok(())
-            });
-            let _ = hot_swap_context_trie(self, &[], &[]);
+            }) {
+                warn!(error = %err, "undo auto_correction invalidate failed");
+            }
+            if let Err(err) = hot_swap_context_trie(self, &[], &[]) {
+                warn!(error = %err, "undo trie hot-swap failed");
+            }
         }
         let outcome = HudOutcome::Undone(text);
         self.signal_hud(outcome.clone()).await;
@@ -2609,6 +2665,150 @@ fn elapsed_since(now: Instant, then: Instant) -> Duration {
 fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> &[f32] {
     let start = clause_start_sample.min(samples_16k.len());
     &samples_16k[start..]
+}
+
+impl PipelineHandle {
+    /// Non-blocking 5s dwell expiry timer (FR-VOC-3). Stale ids are ignored.
+    ///
+    /// Skipped under `cfg!(test)` so tokio test runtimes are not held open for 5s;
+    /// tests call `end_dwell_now_for_test` / next-commit `on_dwell_expired` instead.
+    /// No-ops when no Tokio runtime is available. Aborts any prior timer.
+    pub fn schedule_dwell_expiry(&self, dwell_id: u64) {
+        self.abort_dwell_timer();
+        if cfg!(test) {
+            trace!(dwell_id, "cfg(test): dwell timer not scheduled");
+            return;
+        }
+        let handle = self.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            trace!(dwell_id, "no tokio runtime; dwell timer not scheduled");
+            return;
+        };
+        let join = rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f32(crate::ibus::DWELL_SECS)).await;
+            if let Err(err) = handle.on_dwell_expired(Some(dwell_id)) {
+                warn!(error = %err, dwell_id, "dwell expiry failed");
+            }
+        });
+        if let Ok(mut slot) = self.inner.dwell_timer_abort.lock() {
+            *slot = Some(join.abort_handle());
+        }
+    }
+
+    fn abort_dwell_timer(&self) {
+        if let Ok(mut slot) = self.inner.dwell_timer_abort.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Resolve active dwell: edits → finalize+learn+hot_swap; else → accept (ngrams + voice profile).
+    ///
+    /// `expected_id`: when `Some`, no-op if the active dwell id differs (stale timer) or is absent.
+    /// When `None`, resolves whatever Observing dwell is present (next-commit / tests).
+    pub fn on_dwell_expired(&self, expected_id: Option<u64>) -> Result<(), String> {
+        // Drop the pending timer so early end (next commit / tests) does not hold the runtime.
+        if expected_id.is_none() {
+            self.abort_dwell_timer();
+        }
+        let decision = {
+            let mut eng = self
+                .inner
+                .ibus_engine
+                .lock()
+                .map_err(|e| format!("ibus lock: {e}"))?;
+            let Some(obs) = eng.active_dwell.as_mut() else {
+                return Ok(());
+            };
+            if let Some(id) = expected_id {
+                if obs.id != id {
+                    return Ok(());
+                }
+            }
+            if !matches!(obs.state, crate::ibus::DwellState::Observing) {
+                return Ok(());
+            }
+            let has_edits = obs.backspace_count > 0 && !obs.typed_replacement.is_empty();
+            if has_edits {
+                let pairs = eng.finalize_dwell_corrections();
+                DwellEnd::Learn(pairs)
+            } else {
+                let obs = eng
+                    .active_dwell
+                    .take()
+                    .expect("active_dwell checked above");
+                DwellEnd::Accept(obs)
+            }
+        };
+
+        match decision {
+            DwellEnd::Learn(pairs) => {
+                if pairs.is_empty() {
+                    // Edits filtered to nothing — treat as accept to avoid empty Corrected state.
+                    if let Ok(mut eng) = self.inner.ibus_engine.lock() {
+                        if let Some(obs) = eng.active_dwell.take() {
+                            drop(eng);
+                            return self.accept_taken_dwell(obs);
+                        }
+                    }
+                    return Ok(());
+                }
+                self.with_store(|store| {
+                    learn_dwell_corrections(store, &pairs)?;
+                    Ok(())
+                })?;
+                if let Err(err) = hot_swap_context_trie(self, &[], &[]) {
+                    warn!(error = %err, "dwell learn trie hot-swap failed");
+                }
+                // Leave active_dwell in Corrected so undo_last can invalidate.
+                Ok(())
+            }
+            DwellEnd::Accept(obs) => self.accept_taken_dwell(obs),
+        }
+    }
+
+    fn accept_taken_dwell(&self, mut obs: crate::ibus::DwellObservation) -> Result<(), String> {
+        // Sibling of `audio/` → `…/narad/voice_profile.json` in production (same as XDG)
+        // and `temp/voice_profile.json` in tests (audio_dir is temp/audio).
+        let profile_path = self
+            .inner
+            .audio_dir
+            .parent()
+            .unwrap_or(self.inner.audio_dir.as_path())
+            .join("voice_profile.json");
+        self.with_store(|store| {
+            accept_dwell_utterance(store, &mut obs, &profile_path, None)?;
+            Ok(())
+        })?;
+        if let Ok(mut eng) = self.inner.ibus_engine.lock() {
+            eng.active_dwell = Some(obs);
+        }
+        Ok(())
+    }
+
+    /// Test/helper: immediately run the same path as the 5s timer / next-commit replace.
+    pub fn end_dwell_now_for_test(&self) -> Result<(), String> {
+        self.on_dwell_expired(None)
+    }
+
+    /// Start a dwell via IBus `commit_text` without scheduling the 5s timer (CSI tests).
+    /// Production `commit_clause` / preedit-commit paths call `schedule_dwell_expiry`.
+    pub fn commit_text_start_dwell(&self, text: &str) -> String {
+        if let Err(err) = self.on_dwell_expired(None) {
+            warn!(error = %err, "prior dwell end before commit_text_start_dwell failed");
+        }
+        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            ibus.commit_text(text)
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+enum DwellEnd {
+    Learn(Vec<(String, String)>),
+    Accept(crate::ibus::DwellObservation),
 }
 
 /// Persist Myers-filtered correction pairs into `auto_corrections` (Pillar 1).

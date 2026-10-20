@@ -197,6 +197,9 @@ pub fn myers_word_replacements(observed: &str, corrected: &str) -> Vec<(String, 
 }
 
 /// Myers replacements with stopword / length filter (FR-VOC-3).
+///
+/// Rejects a candidate when either side is a functional stopword, or either
+/// side is shorter than 2 characters.
 pub fn extract_filtered_corrections(observed: &str, corrected: &str) -> Vec<(String, String)> {
     myers_word_replacements(observed, corrected)
         .into_iter()
@@ -204,8 +207,8 @@ pub fn extract_filtered_corrections(observed: &str, corrected: &str) -> Vec<(Str
             if mis.len() < 2 || cor.len() < 2 || mis == cor {
                 return false;
             }
-            // Reject when both sides are functional stopwords.
-            !(is_functional_stopword(mis) && is_functional_stopword(cor))
+            // Reject if either side is a functional stopword (the/is/at/...).
+            !is_functional_stopword(mis) && !is_functional_stopword(cor)
         })
         .collect()
 }

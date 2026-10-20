@@ -5,6 +5,7 @@
 //! 3. Ctrl+Z / invalidate → `is_deleted=true`
 //! 4. Accepted utterance → `user_ngrams` + `voice_profile.json`
 //! 5. `clausal_pause_threshold` clamps to 280..=450ms
+//! 6. IBus seam: commit_text → observe_dwell_key → end_dwell_now_for_test → SQLite
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,16 +20,27 @@ use naradd::audio::{
     clausal_pause_threshold, default_voice_profile, load_voice_profile, save_voice_profile,
     update_voice_profile_on_accept, VoiceProfile,
 };
+use naradd::config::NaradConfig;
 use naradd::ibus::{
-    extract_filtered_corrections, DwellObservation, DwellState, DWELL_SECS,
+    extract_filtered_corrections, DwellObservation, DwellState, KEYVAL_BACKSPACE, DWELL_SECS,
 };
 use naradd::pipeline::{
-    accept_dwell_utterance, learn_dwell_corrections, undo_dwell_corrections,
+    accept_dwell_utterance, learn_dwell_corrections, undo_dwell_corrections, PipelineHandle,
 };
 use tempfile::TempDir;
 
 fn open_store(dir: &TempDir) -> HistoryStore {
     HistoryStore::open(dir.path().join("csi.db")).expect("open store")
+}
+
+fn test_pipeline(dir: &TempDir) -> PipelineHandle {
+    let store = HistoryStore::open(dir.path().join("pipe.db")).expect("open");
+    PipelineHandle::new(
+        NaradConfig::default(),
+        store,
+        None,
+        dir.path().join("audio"),
+    )
 }
 
 #[test]
@@ -67,6 +79,101 @@ fn dwell_backspace_correction_writes_auto_corrections() {
             .iter()
             .any(|(m, c, count)| m == "forwarded" && c == "perverted" && *count >= 1),
         "auto_corrections missing pair: {active:?}"
+    );
+
+    // Either-side stopword filter: reject "the" → "a".
+    let filtered = extract_filtered_corrections("the quick", "a quick");
+    assert!(
+        filtered.is_empty(),
+        "stopword-sided pairs must be rejected: {filtered:?}"
+    );
+}
+
+#[tokio::test]
+async fn ibus_seam_commit_observe_end_dwell_writes_auto_corrections() {
+    let dir = TempDir::new().expect("tempdir");
+    // Learn path only (no voice_profile write); do not mutate process XDG env.
+    let pipe = test_pipeline(&dir);
+
+    pipe.commit_text_start_dwell("the law forwarded the law");
+    let snap = pipe.ibus_engine_state();
+    let dwell = snap.active_dwell.expect("dwell started on commit_text");
+    assert_eq!(dwell.state, DwellState::Observing);
+    assert_eq!(dwell.clause_text, "the law forwarded the law");
+
+    // Drive the same observe_dwell_key path used by handle_physical_key (idle).
+    for _ in 0.."forwarded the law".len() {
+        let action = pipe.handle_physical_key(KEYVAL_BACKSPACE, 0, 0);
+        assert_eq!(action, naradd::ibus::PhysicalKeyAction::PassThrough);
+    }
+    for ch in "perverted the law".chars() {
+        let action = pipe.handle_physical_key(ch as u32, 0, 0);
+        assert_eq!(action, naradd::ibus::PhysicalKeyAction::PassThrough);
+    }
+
+    let mid = pipe.ibus_engine_state();
+    let mid_dwell = mid.active_dwell.expect("dwell still observing");
+    assert!(mid_dwell.backspace_count > 0);
+    assert!(!mid_dwell.typed_replacement.is_empty());
+
+    pipe.end_dwell_now_for_test().expect("end dwell");
+
+    let after = pipe.ibus_engine_state();
+    let after_dwell = after.active_dwell.expect("Corrected dwell retained for undo");
+    assert!(
+        matches!(
+            &after_dwell.state,
+            DwellState::Corrected {
+                misrecognized,
+                corrected
+            } if misrecognized == "forwarded" && corrected == "perverted"
+        ),
+        "expected Corrected(forwarded→perverted), got {:?}",
+        after_dwell.state
+    );
+
+    let active = pipe
+        .with_store(|store| {
+            store
+                .list_active_auto_corrections()
+                .map_err(|e| e.to_string())
+        })
+        .expect("list");
+    assert!(
+        active
+            .iter()
+            .any(|(m, c, count)| m == "forwarded" && c == "perverted" && *count >= 1),
+        "auto_corrections missing pair after IBus seam: {active:?}"
+    );
+}
+
+#[tokio::test]
+async fn next_commit_ends_prior_dwell_as_accept() {
+    let dir = TempDir::new().expect("tempdir");
+    let pipe = test_pipeline(&dir);
+
+    pipe.commit_text_start_dwell("the quick brown fox");
+    // No edits — next commit replaces dwell and must accept prior (ngrams + profile).
+    pipe.commit_text_start_dwell("second clause");
+
+    let prior = pipe.ibus_engine_state();
+    let dwell = prior.active_dwell.expect("second dwell");
+    assert_eq!(dwell.clause_text, "second clause");
+    assert_eq!(dwell.state, DwellState::Observing);
+
+    // Prove accept ingested bigrams (seen count beats Laplace unseen).
+    let seen = pipe
+        .with_store(|store| store.ngram_log_prob("the", "quick").map_err(|e| e.to_string()))
+        .expect("seen");
+    let unseen = pipe
+        .with_store(|store| store.ngram_log_prob("the", "zzzz").map_err(|e| e.to_string()))
+        .expect("unseen");
+    assert!(seen > unseen, "seen={seen} unseen={unseen}");
+
+    let profile_path = dir.path().join("voice_profile.json");
+    assert!(
+        profile_path.is_file(),
+        "accept path should write voice_profile beside temp audio dir"
     );
 }
 

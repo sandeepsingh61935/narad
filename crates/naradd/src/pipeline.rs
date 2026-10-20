@@ -532,6 +532,35 @@ impl PipelineHandle {
         Some(committed)
     }
 
+    /// Pump-facing clausal path (FR-ASR-7): gate on silence ≥ pause threshold, then Tier-2 PCM commit.
+    ///
+    /// Returns `Some(text)` only on success — caller may reset stream/hypothesis.
+    /// Returns `None` when threshold not met, Tier-2 missing/failed, or empty inputs (leave pre-edit alone).
+    pub async fn try_pump_clausal_tier2_commit(
+        &self,
+        silence_dur: Duration,
+        clause_pcm: &[f32],
+        next_cursor: usize,
+        tier1_hypothesis: &str,
+    ) -> Option<String> {
+        if silence_dur < self.clausal_pause_threshold() {
+            return None;
+        }
+        if tier1_hypothesis.trim().is_empty() || clause_pcm.is_empty() {
+            return None;
+        }
+        if !self.has_tier2_path() {
+            return None;
+        }
+        self.commit_clause_audio(clause_pcm, next_cursor, tier1_hypothesis)
+            .await
+    }
+
+    /// ADR-0009 soft ceiling applies only when Tier-2 is absent (no sample-aligned sentence cut).
+    pub(crate) fn soft_ceiling_uses_tier1_text(has_tier2: bool) -> bool {
+        !has_tier2
+    }
+
     async fn transcribe_clause_pcm(&self, samples: Vec<f32>) -> anyhow::Result<String> {
         if let Ok(guard) = self.inner.tier2_override.lock() {
             if let Some(f) = guard.as_ref() {
@@ -1188,13 +1217,12 @@ impl PipelineHandle {
 
                 let silence_dur = prosody_tracker.silence_duration();
                 let word_count = current_hypothesis.split_whitespace().count();
-                let pause_threshold = handle.clausal_pause_threshold();
-                let clausal_pause = silence_dur >= pause_threshold;
                 let has_tier2 = handle.has_tier2_path();
 
-                // Soft ceiling (ADR-0009): with Tier-2, commit via PCM; else Tier-1 text path.
+                // Soft ceiling (ADR-0009): Tier-1 text prune only when Tier-2 absent.
+                // With Tier-2, defer commits to the 350ms clausal PCM path (no sample-aligned cut).
                 let mut sentence_split = None;
-                if word_count >= 20 {
+                if PipelineHandle::soft_ceiling_uses_tier1_text(has_tier2) && word_count >= 20 {
                     if let Some(pos) = current_hypothesis.rfind(|c| c == '.' || c == '?') {
                         let completed = current_hypothesis[..=pos].trim().to_string();
                         let subsequent = current_hypothesis[pos + 1..].trim().to_string();
@@ -1208,41 +1236,43 @@ impl PipelineHandle {
                 }
 
                 if let Some((completed, subsequent)) = sentence_split {
-                    if has_tier2 {
-                        if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
-                            let _ = handle
-                                .commit_clause_audio(&pcm, end, &completed)
-                                .await;
-                            handle.reset_online_stream(&mut stream);
-                            prosody_tracker.reset();
-                            current_hypothesis.clear();
-                            last_partial.clear();
-                        }
+                    handle.commit_clause(&completed).await;
+                    // Non-destructive: do not reset the streaming decoder (ADR-0009/0010).
+                    if subsequent.is_empty() {
+                        prosody_tracker.reset();
+                        current_hypothesis.clear();
+                        last_partial.clear();
                     } else {
-                        handle.commit_clause(&completed).await;
-                        if subsequent.is_empty() {
-                            prosody_tracker.reset();
-                            current_hypothesis.clear();
-                            last_partial.clear();
-                        } else {
-                            current_hypothesis = subsequent.clone();
-                            last_partial = subsequent.clone();
-                            if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                                ibus.update_preedit(&subsequent, subsequent.len() as u32, true);
-                            }
+                        current_hypothesis = subsequent.clone();
+                        last_partial = subsequent.clone();
+                        if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
+                            ibus.update_preedit(&subsequent, subsequent.len() as u32, true);
                         }
                     }
-                } else if clausal_pause && !current_hypothesis.trim().is_empty() {
+                } else if !current_hypothesis.trim().is_empty() {
                     if has_tier2 {
                         if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
                             let hyp = current_hypothesis.clone();
-                            let _ = handle.commit_clause_audio(&pcm, end, &hyp).await;
-                            handle.reset_online_stream(&mut stream);
-                            prosody_tracker.reset();
-                            current_hypothesis.clear();
-                            last_partial.clear();
+                            match handle
+                                .try_pump_clausal_tier2_commit(silence_dur, &pcm, end, &hyp)
+                                .await
+                            {
+                                Some(_) => {
+                                    handle.reset_online_stream(&mut stream);
+                                    prosody_tracker.reset();
+                                    current_hypothesis.clear();
+                                    last_partial.clear();
+                                }
+                                None => {
+                                    if silence_dur >= handle.clausal_pause_threshold() {
+                                        warn!(
+                                            "Tier-2 clausal commit failed or skipped; retaining pre-edit and clause cursor"
+                                        );
+                                    }
+                                }
+                            }
                         }
-                    } else {
+                    } else if silence_dur >= handle.clausal_pause_threshold() {
                         // No Tier-2: keep pre-edit; do not commit Tier-1 as final (FR-ASR-7).
                         warn!(
                             "clausal pause without Tier-2; deferring commit until stop/offline path"
@@ -4019,10 +4049,31 @@ mod tests {
 
             let tier1_hypothesis = "wrong tier one hypothesis";
             let pcm = vec![0.2f32; 6400]; // 400ms @ 16 kHz
-            let committed = pipe
-                .commit_clause_audio(&pcm, pcm.len(), tier1_hypothesis)
+
+            // Below threshold: pump helper must not commit or advance cursor.
+            assert!(
+                pipe.try_pump_clausal_tier2_commit(
+                    Duration::from_millis(200),
+                    &pcm,
+                    pcm.len(),
+                    tier1_hypothesis,
+                )
                 .await
-                .expect("tier2 commit");
+                .is_none()
+            );
+            assert_eq!(pipe.clause_start_sample(), 0);
+            assert!(pipe.clausal_commits().is_empty());
+
+            // ≥350ms silence: same path the pump uses after copy_clause_pcm.
+            let committed = pipe
+                .try_pump_clausal_tier2_commit(
+                    Duration::from_millis(350),
+                    &pcm,
+                    pcm.len(),
+                    tier1_hypothesis,
+                )
+                .await
+                .expect("tier2 commit at 350ms pause");
 
             assert!(
                 committed.contains("Tier2 clause"),
@@ -4038,11 +4089,15 @@ mod tests {
                 vec![format!("Tier2 clause of {} samples.", pcm.len())]
             );
 
-            // Second clause advances cursor again
             let pcm2 = vec![0.1f32; 1600];
             let next = pipe.clause_start_sample() + pcm2.len();
             let committed2 = pipe
-                .commit_clause_audio(&pcm2, next, "another tier1 draft")
+                .try_pump_clausal_tier2_commit(
+                    Duration::from_millis(400),
+                    &pcm2,
+                    next,
+                    "another tier1 draft",
+                )
                 .await
                 .expect("second tier2 commit");
             assert!(committed2.contains("Tier2 clause of 1600"));
@@ -4050,6 +4105,49 @@ mod tests {
             assert_eq!(pipe.clausal_commits().len(), 2);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn clausal_tier2_commit_failure_preserves_clause_cursor() {
+        let (_dir, pipe) = test_pipe();
+        pipe.set_tier2_override(Arc::new(|_samples: &[f32]| {
+            Err(anyhow::anyhow!("simulated tier2 failure"))
+        }));
+
+        {
+            let mut st = pipe.inner.state.lock().expect("state");
+            st.dbus_state = SessionState::LISTENING.to_string();
+            st.utterance_mode = "plain".to_string();
+            st.clause_start_sample = 100;
+        }
+
+        let pcm = vec![0.2f32; 1600];
+        let outcome = pipe
+            .try_pump_clausal_tier2_commit(
+                Duration::from_millis(350),
+                &pcm,
+                100 + pcm.len(),
+                "preedit still live",
+            )
+            .await;
+        assert!(outcome.is_none(), "failed Tier-2 must not report success");
+        assert_eq!(
+            pipe.clause_start_sample(),
+            100,
+            "cursor must stay put on Tier-2 failure"
+        );
+        assert!(pipe.clausal_commits().is_empty());
+        // Pump contract: None ⇒ do not reset stream / clear hypothesis (Important 1).
+        assert!(!PipelineHandle::soft_ceiling_uses_tier1_text(true));
+    }
+
+    #[test]
+    fn soft_ceiling_disabled_when_tier2_present() {
+        assert!(PipelineHandle::soft_ceiling_uses_tier1_text(false));
+        assert!(
+            !PipelineHandle::soft_ceiling_uses_tier1_text(true),
+            "with Tier-2, soft ceiling must defer to clausal pause (ADR-0009)"
+        );
     }
 }
 

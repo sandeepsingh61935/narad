@@ -655,18 +655,26 @@ impl PipelineHandle {
                 return f(&samples);
             }
         }
-        let tier2 = self
+        // Snapshot trie hotwords + Tier-2 engine under lock, decode off-thread.
+        let job = self
             .inner
             .two_tier
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|tt| Arc::clone(&tt.tier2)));
-        if let Some(engine) = tier2 {
-            return tokio::task::spawn_blocking(move || engine.transcribe(&samples, 16_000))
-                .await
-                .map_err(|e| anyhow::anyhow!("tier2 join: {e}"))?;
-        }
-        anyhow::bail!("no Tier-2 clause decoder available")
+            .and_then(|g| g.as_ref().map(|tt| tt.clause_decode_job()));
+        let Some(job) = job else {
+            anyhow::bail!("no Tier-2 clause decoder available");
+        };
+        let text = tokio::task::spawn_blocking(move || job.run(&samples))
+            .await
+            .map_err(|e| anyhow::anyhow!("tier2 join: {e}"))??;
+        // Post-hoc user n-gram pass (single-hypothesis limit; see rescore_hypothesis_best_effort).
+        let rescored = self
+            .with_store(|store| {
+                asr::rescore_hypothesis_best_effort(store, &text).map_err(|e| e.to_string())
+            })
+            .unwrap_or(text);
+        Ok(rescored)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -2661,10 +2669,20 @@ fn elapsed_since(now: Instant, then: Instant) -> Duration {
     now.checked_duration_since(then).unwrap_or(Duration::ZERO)
 }
 
-/// Stop-path PCM for Tier-2: only the uncommitted clause (`clause_start_sample..`), not the full buffer.
+/// Hard cap for stop-path Tier-2 decode (ADR-0011 soft ceiling / stop-latency budget).
+const MAX_STOP_TAIL_SAMPLES: usize = (1.5 * audio::TARGET_SAMPLE_RATE as f64) as usize; // 24_000 @ 16 kHz
+
+/// Stop-path PCM for Tier-2: uncommitted clause (`clause_start_sample..`), hard-capped to ≤1.5s.
+///
+/// When the clause buffer is longer than 1.5s, keep the **final** 1.5s (matches poc-comparative).
 fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> &[f32] {
     let start = clause_start_sample.min(samples_16k.len());
-    &samples_16k[start..]
+    let tail = &samples_16k[start..];
+    if tail.len() > MAX_STOP_TAIL_SAMPLES {
+        &tail[tail.len() - MAX_STOP_TAIL_SAMPLES..]
+    } else {
+        tail
+    }
 }
 
 impl PipelineHandle {
@@ -4582,8 +4600,27 @@ mod tests {
             "tail should be ≤1.5s for stop-latency budget"
         );
         assert!(select_stop_tail_samples(&pcm, pcm.len()).is_empty());
-        assert_eq!(select_stop_tail_samples(&pcm, 0).len(), pcm.len());
+        assert_eq!(
+            select_stop_tail_samples(&pcm, 0).len(),
+            MAX_STOP_TAIL_SAMPLES,
+            "clause_start=0 with buffer ≫1.5s must hard-cap to 1.5s"
+        );
         assert_eq!(select_stop_tail_samples(&pcm, 99_999).len(), 0);
+    }
+
+    #[test]
+    fn select_stop_tail_samples_caps_at_1_5s_when_clause_start_is_zero() {
+        let pcm = vec![0.25f32; 80_000]; // 5.0s @ 16 kHz ≫ 1.5s
+        let tail = select_stop_tail_samples(&pcm, 0);
+        assert!(
+            tail.len() <= (1.5 * audio::TARGET_SAMPLE_RATE as f64) as usize,
+            "tail len {} exceeds 1.5s @ 16 kHz",
+            tail.len()
+        );
+        assert_eq!(tail.len(), MAX_STOP_TAIL_SAMPLES);
+        // Cap keeps the final 1.5s of the clause buffer.
+        assert_eq!(tail[0], pcm[pcm.len() - MAX_STOP_TAIL_SAMPLES]);
+        assert_eq!(*tail.last().unwrap(), *pcm.last().unwrap());
     }
 
     #[tokio::test]

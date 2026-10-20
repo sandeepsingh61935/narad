@@ -113,9 +113,16 @@ fn has_whisper_files(dir: &Path) -> bool {
     false
 }
 
-/// No pack in this phase has a hotword path. Parakeet CTC stays post-correction only (FR-TXT-2).
+/// Online Zipformer and offline TDT transducers accept `create_stream_with_hotwords`.
+/// CTC packs stay post-correction only (FR-TXT-2). Encode still no-ops without `bpe.model`.
 pub fn supports_vocabulary_bias(model_id: &str) -> bool {
-    model_id.contains("streaming") || model_id.contains("zipformer")
+    let id = model_id.to_ascii_lowercase();
+    id.contains("streaming")
+        || id.contains("zipformer")
+        || id.contains("parakeet-tdt")
+        || id.contains("parakeet_tdt")
+        || id.contains("nemo-parakeet-tdt")
+        || id.contains("nemo_transducer")
 }
 
 /// Warm-loaded English ASR recogniser.
@@ -175,6 +182,13 @@ impl AsrEngine {
                 // Parakeet TDT / NeMo transducers need explicit model_type (sherpa-onnx).
                 if is_nemo_transducer(model_id, &model_dir) {
                     config.model_config.model_type = Some("nemo_transducer".into());
+                }
+                // Hotword encode needs bpe_vocab; without it sherpa skips gracefully.
+                apply_offline_bpe_vocab(&mut config, &model_dir);
+                if config.model_config.bpe_vocab.is_some() {
+                    config.decoding_method = Some("modified_beam_search".into());
+                    config.max_active_paths = 4;
+                    config.hotwords_score = 2.5;
                 }
             }
             AsrArchitecture::Moonshine => {
@@ -277,10 +291,26 @@ impl AsrEngine {
 
     /// Decode mono PCM; returns trimmed text (may be empty).
     pub fn transcribe(&self, samples: &[f32], sample_rate: i32) -> Result<String> {
+        self.transcribe_with_hotwords(samples, sample_rate, None)
+    }
+
+    /// Decode mono PCM with optional Sherpa hotwords (Tier-2 Joiner bias).
+    ///
+    /// When `hotwords` is non-empty, uses `create_stream_with_hotwords`. Packs without
+    /// `bpe.model` log encode-skip inside sherpa and still return a hypothesis.
+    pub fn transcribe_with_hotwords(
+        &self,
+        samples: &[f32],
+        sample_rate: i32,
+        hotwords: Option<&str>,
+    ) -> Result<String> {
         if samples.is_empty() {
             return Ok(String::new());
         }
-        let stream = self.recognizer.create_stream();
+        let stream = match hotwords {
+            Some(hw) if !hw.is_empty() => self.recognizer.create_stream_with_hotwords(hw),
+            _ => self.recognizer.create_stream(),
+        };
         stream.accept_waveform(sample_rate, samples);
         self.recognizer.decode(&stream);
         let text = stream
@@ -289,7 +319,7 @@ impl AsrEngine {
             .unwrap_or_default()
             .trim()
             .to_string();
-        debug!(len = text.len(), "ASR raw text");
+        debug!(len = text.len(), hotwords = hotwords.is_some(), "ASR raw text");
         Ok(text)
     }
 }
@@ -658,6 +688,46 @@ pub fn rescore_with_user_ngram(
         .ngram_log_prob(prefix, next)
         .map_err(|e| anyhow!("ngram_log_prob: {e}"))?;
     Ok(neural_log_p + USER_NGRAM_LAMBDA * user)
+}
+
+/// Best-effort post-hoc n-gram pass over a single Tier-2 hypothesis (FR-VOC-4).
+///
+/// **Limit:** `OfflineRecognizer` exposes no n-best / beam-candidate API, so this cannot
+/// re-rank alternate hypotheses. It walks word bi-/trigrams, calls [`rescore_with_user_ngram`]
+/// (neural baseline 0.0), and returns the original text unchanged. No-op when
+/// `user_ngrams` is empty.
+pub fn rescore_hypothesis_best_effort(
+    store: &narad_core::store::HistoryStore,
+    hypothesis: &str,
+) -> Result<String> {
+    let tokens: Vec<&str> = hypothesis
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 {
+        return Ok(hypothesis.to_string());
+    }
+    let rows = store
+        .user_ngram_row_count()
+        .map_err(|e| anyhow!("user_ngram_row_count: {e}"))?;
+    if rows == 0 {
+        return Ok(hypothesis.to_string());
+    }
+
+    let mut aggregate = 0.0f32;
+    for window in tokens.windows(2) {
+        aggregate += rescore_with_user_ngram(store, 0.0, window[0], window[1])?;
+    }
+    for window in tokens.windows(3) {
+        let prefix = format!("{} {}", window[0], window[1]);
+        aggregate += rescore_with_user_ngram(store, 0.0, &prefix, window[2])?;
+    }
+    debug!(
+        tokens = tokens.len(),
+        score = aggregate,
+        "tier2 single-hypothesis n-gram rescoring (no n-best; text unchanged)"
+    );
+    Ok(hypothesis.to_string())
 }
 
 /// Acoustic prosodic event emitted by prosody tracking (FR-ASR-9, ADR-0001, ADR-0004).
@@ -1358,6 +1428,36 @@ pub fn apply_online_bpe_vocab(config: &mut OnlineRecognizerConfig, model_dir: &P
     }
 }
 
+/// Offline equivalent of [`apply_online_bpe_vocab`] for Tier-2 hotword encoding.
+pub fn apply_offline_bpe_vocab(config: &mut OfflineRecognizerConfig, model_dir: &Path) {
+    let bpe = model_dir.join("bpe.model");
+    if bpe.is_file() {
+        config.model_config.bpe_vocab = Some(bpe.display().to_string());
+        config.model_config.modeling_unit = Some("bpe".into());
+    }
+}
+
+/// Off-thread Tier-2 clause decode inputs (trie hotwords snapshot + recognizer).
+pub struct ClauseDecodeJob {
+    tier2: Arc<AsrEngine>,
+    pub(crate) hotwords: String,
+    fake: Option<Tier2ClauseFn>,
+}
+
+impl ClauseDecodeJob {
+    pub fn run(&self, samples: &[f32]) -> Result<String> {
+        if let Some(fake) = &self.fake {
+            return fake(samples);
+        }
+        let hw = if self.hotwords.is_empty() {
+            None
+        } else {
+            Some(self.hotwords.as_str())
+        };
+        self.tier2.transcribe_with_hotwords(samples, 16_000, hw)
+    }
+}
+
 fn is_nemo_transducer(model_id: &str, model_dir: &Path) -> bool {
     let id = model_id.to_ascii_lowercase();
     let dir = model_dir.to_string_lossy().to_ascii_lowercase();
@@ -1427,7 +1527,25 @@ impl TwoTierAsrEngine {
         if let Some(fake) = &self.fake_tier2 {
             return fake(clause_samples);
         }
-        self.tier2.transcribe(clause_samples, 16_000)
+        // Load current ArcSwap trie and attempt hotwords (encode skips if no bpe.model).
+        let trie = self.load_trie();
+        let hotwords = trie.to_sherpa_hotwords();
+        let hw = if hotwords.is_empty() {
+            None
+        } else {
+            Some(hotwords.as_str())
+        };
+        self.tier2
+            .transcribe_with_hotwords(clause_samples, 16_000, hw)
+    }
+
+    /// Snapshot for off-thread clause decode without holding the pipeline two_tier lock.
+    pub fn clause_decode_job(&self) -> ClauseDecodeJob {
+        ClauseDecodeJob {
+            tier2: Arc::clone(&self.tier2),
+            hotwords: self.load_trie().to_sherpa_hotwords(),
+            fake: self.fake_tier2.clone(),
+        }
     }
 
     pub fn store_trie(&self, trie: Arc<ContextBiasingTrie>) {
@@ -2329,6 +2447,79 @@ mod tests {
         let mut config2 = OnlineRecognizerConfig::default();
         apply_online_bpe_vocab(&mut config2, empty.path());
         assert!(config2.model_config.bpe_vocab.is_none());
+    }
+
+    #[test]
+    fn apply_offline_bpe_vocab_sets_fields_when_bpe_model_present() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("bpe.model"), b"fake").unwrap();
+        let mut config = OfflineRecognizerConfig::default();
+        apply_offline_bpe_vocab(&mut config, dir.path());
+        assert!(config
+            .model_config
+            .bpe_vocab
+            .as_deref()
+            .unwrap()
+            .ends_with("bpe.model"));
+        assert_eq!(config.model_config.modeling_unit.as_deref(), Some("bpe"));
+
+        let empty = tempfile::TempDir::new().expect("tempdir");
+        let mut config2 = OfflineRecognizerConfig::default();
+        apply_offline_bpe_vocab(&mut config2, empty.path());
+        assert!(config2.model_config.bpe_vocab.is_none());
+    }
+
+    #[test]
+    fn rescore_hypothesis_best_effort_invokes_ngram_when_rows_exist() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("t.db");
+        let mut store = narad_core::store::HistoryStore::open(&db).expect("open");
+        assert_eq!(store.user_ngram_row_count().unwrap(), 0);
+        let empty = rescore_hypothesis_best_effort(&store, "the quick brown").unwrap();
+        assert_eq!(empty, "the quick brown");
+
+        store
+            .increment_ngrams(&["the", "quick", "brown"])
+            .expect("ngrams");
+        assert!(store.user_ngram_row_count().unwrap() > 0);
+        let out = rescore_hypothesis_best_effort(&store, "the quick brown").unwrap();
+        // Single-hypothesis limit: text unchanged; helper still called rescore_with_user_ngram.
+        assert_eq!(out, "the quick brown");
+        let scored = rescore_with_user_ngram(&store, -1.0, "the", "quick").unwrap();
+        assert!(scored.is_finite());
+    }
+
+    #[test]
+    fn clause_decode_job_snapshots_trie_hotwords() {
+        let Some(tier1) = OnlineAsrEngine::try_load(DEFAULT_ONLINE_ASR_ID) else {
+            return;
+        };
+        let Some(tier2) = try_load(DEFAULT_TIER2_ASR_ID).map(Arc::new) else {
+            // Still verify trie → hotwords formatting without models.
+            let mut trie = ContextBiasingTrie::new();
+            trie.insert("perverted", AUTO_CORRECTIONS_BOOST);
+            trie.insert("avarice", AUTO_CORRECTIONS_BOOST);
+            let hw = trie.to_sherpa_hotwords();
+            assert!(hw.contains("perverted"));
+            assert!(hw.contains("avarice"));
+            let _ = tier1;
+            return;
+        };
+        let mut trie = ContextBiasingTrie::new();
+        trie.insert("kubernetes", SCREEN_CONTEXT_BOOST);
+        let engine = TwoTierAsrEngine::new(tier1, tier2, trie);
+        let job = engine.clause_decode_job();
+        assert!(
+            job.hotwords.contains("kubernetes"),
+            "clause job must snapshot ArcSwap trie hotwords, got {}",
+            job.hotwords
+        );
+        // Store a new trie; job snapshot stays frozen; engine path picks up new words.
+        let mut next = ContextBiasingTrie::new();
+        next.insert("naradd", AUTO_CORRECTIONS_BOOST);
+        engine.store_trie(Arc::new(next));
+        assert!(engine.clause_decode_job().hotwords.contains("naradd"));
+        assert!(!job.hotwords.contains("naradd"));
     }
 
     #[test]

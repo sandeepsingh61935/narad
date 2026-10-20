@@ -1,4 +1,5 @@
-//! SQLite + FTS5 history store (FR-HIS-1, FR-HIS-3, FR-HIS-6, FR-HIS-7, FR-HIS-8).
+//! SQLite + FTS5 history store (FR-HIS-1, FR-HIS-3, FR-HIS-6, FR-HIS-7, FR-HIS-8)
+//! plus CSI tables `auto_corrections` / `user_ngrams` / `dictionary` (FR-VOC-3/4).
 //!
 //! Entry primary keys are `i64` values from SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`
 //! (the stable `rowid` for FTS5 external-content sync).
@@ -483,6 +484,122 @@ impl HistoryStore {
         }
         Ok(cleared)
     }
+
+    /// Insert or increment an auto-learned correction pair (FR-VOC-3).
+    pub fn upsert_auto_correction(
+        &mut self,
+        misrecognized: &str,
+        corrected: &str,
+    ) -> Result<(), StoreError> {
+        let last_used = now_millis()?;
+        let updated = self.conn.execute(
+            "UPDATE auto_corrections
+             SET count = count + 1, last_used = ?3, is_deleted = 0
+             WHERE misrecognized_text = ?1 AND corrected_text = ?2",
+            params![misrecognized, corrected, last_used],
+        )?;
+        if updated == 0 {
+            self.conn.execute(
+                "INSERT INTO auto_corrections (
+                    misrecognized_text, corrected_text, count, last_used, is_deleted
+                 ) VALUES (?1, ?2, 1, ?3, 0)",
+                params![misrecognized, corrected, last_used],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Soft-delete a correction pair (`is_deleted=1`, `count=0`) for UndoLast (FR-VOC-3).
+    pub fn invalidate_auto_correction(
+        &mut self,
+        misrecognized: &str,
+        corrected: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE auto_corrections
+             SET is_deleted = 1, count = 0
+             WHERE misrecognized_text = ?1 AND corrected_text = ?2",
+            params![misrecognized, corrected],
+        )?;
+        Ok(())
+    }
+
+    /// Active (`is_deleted=0`) correction pairs as `(misrecognized, corrected, count)`.
+    pub fn list_active_auto_corrections(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT misrecognized_text, corrected_text, count
+             FROM auto_corrections
+             WHERE is_deleted = 0
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Increment bigram and trigram counts for an accepted token sequence (FR-VOC-4).
+    pub fn increment_ngrams(&mut self, tokens: &[&str]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for window in tokens.windows(2) {
+            bump_ngram(&tx, window[0], window[1])?;
+        }
+        for window in tokens.windows(3) {
+            let prefix = format!("{} {}", window[0], window[1]);
+            bump_ngram(&tx, &prefix, window[2])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Laplace-smoothed log P(next | prefix) with α = 0.01 (FR-VOC-4).
+    ///
+    /// `P = (c + α) / (c_prefix + α · V)` where `V` is `max(1, DISTINCT next_token)`.
+    pub fn ngram_log_prob(&self, prefix: &str, next: &str) -> Result<f32, StoreError> {
+        const ALPHA: f64 = 0.01;
+        let c: i64 = match self.conn.query_row(
+            "SELECT count FROM user_ngrams
+             WHERE prefix_token = ?1 AND next_token = ?2",
+            params![prefix, next],
+            |row| row.get(0),
+        ) {
+            Ok(count) => count,
+            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+            Err(err) => return Err(err.into()),
+        };
+        let c_prefix: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(count), 0) FROM user_ngrams WHERE prefix_token = ?1",
+                params![prefix],
+                |row| row.get(0),
+            )?;
+        let v: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(DISTINCT next_token) FROM user_ngrams",
+                [],
+                |row| row.get(0),
+            )?;
+        let v = v.max(1) as f64;
+        let p = (c as f64 + ALPHA) / (c_prefix as f64 + ALPHA * v);
+        Ok(p.ln() as f32)
+    }
+}
+
+fn bump_ngram(conn: &Connection, prefix: &str, next: &str) -> Result<(), StoreError> {
+    let updated = conn.execute(
+        "UPDATE user_ngrams SET count = count + 1
+         WHERE prefix_token = ?1 AND next_token = ?2",
+        params![prefix, next],
+    )?;
+    if updated == 0 {
+        conn.execute(
+            "INSERT INTO user_ngrams (prefix_token, next_token, count) VALUES (?1, ?2, 1)",
+            params![prefix, next],
+        )?;
+    }
+    Ok(())
 }
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -799,6 +916,29 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             duration_ms INTEGER NOT NULL,
             PRIMARY KEY (doc_id, chunk_index),
             FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS auto_corrections (
+            id INTEGER PRIMARY KEY,
+            misrecognized_text TEXT NOT NULL,
+            corrected_text TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            last_used INTEGER NOT NULL,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS user_ngrams (
+            prefix_token TEXT NOT NULL,
+            next_token TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (prefix_token, next_token)
+        );
+
+        CREATE TABLE IF NOT EXISTS dictionary (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            spoken TEXT NOT NULL,
+            written TEXT NOT NULL
         );
         ",
     )?;
@@ -1587,5 +1727,154 @@ mod tests {
         assert_eq!(again.utterances, 1);
         assert_eq!(again.speaking_wpm, 0);
         assert_eq!(again.time_saved_ms, 6_000);
+    }
+
+    fn table_columns(store: &HistoryStore, table: &str) -> Vec<String> {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("pragma");
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .expect("map")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("cols")
+    }
+
+    #[test]
+    fn migrate_creates_auto_corrections_user_ngrams_and_dictionary() {
+        let file = NamedTempFile::new().expect("temp db");
+        let store = HistoryStore::open(file.path()).expect("open");
+
+        assert_eq!(
+            table_columns(&store, "auto_corrections"),
+            [
+                "id",
+                "misrecognized_text",
+                "corrected_text",
+                "count",
+                "last_used",
+                "is_deleted",
+            ]
+        );
+        assert_eq!(
+            table_columns(&store, "user_ngrams"),
+            ["prefix_token", "next_token", "count"]
+        );
+        assert_eq!(
+            table_columns(&store, "dictionary"),
+            ["id", "kind", "spoken", "written"]
+        );
+    }
+
+    #[test]
+    fn upsert_auto_correction_increments_count_and_list_active() {
+        let file = NamedTempFile::new().expect("temp db");
+        let mut store = HistoryStore::open(file.path()).expect("open");
+
+        store
+            .upsert_auto_correction("forwarded", "perverted")
+            .expect("upsert 1");
+        store
+            .upsert_auto_correction("forwarded", "perverted")
+            .expect("upsert 2");
+        store
+            .upsert_auto_correction("insake", "avarice")
+            .expect("upsert other");
+
+        let active = store.list_active_auto_corrections().expect("list");
+        assert_eq!(active.len(), 2);
+        let forwarded = active
+            .iter()
+            .find(|(m, c, _)| m == "forwarded" && c == "perverted")
+            .expect("forwarded pair");
+        assert_eq!(forwarded.2, 2);
+        let avarice = active
+            .iter()
+            .find(|(m, c, _)| m == "insake" && c == "avarice")
+            .expect("avarice pair");
+        assert_eq!(avarice.2, 1);
+    }
+
+    #[test]
+    fn invalidate_auto_correction_soft_deletes() {
+        let file = NamedTempFile::new().expect("temp db");
+        let mut store = HistoryStore::open(file.path()).expect("open");
+
+        store
+            .upsert_auto_correction("forwarded", "perverted")
+            .expect("upsert");
+        store
+            .invalidate_auto_correction("forwarded", "perverted")
+            .expect("invalidate");
+
+        let active = store.list_active_auto_corrections().expect("list");
+        assert!(active.is_empty());
+
+        let (count, is_deleted): (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT count, is_deleted FROM auto_corrections
+                 WHERE misrecognized_text = ?1 AND corrected_text = ?2",
+                params!["forwarded", "perverted"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(count, 0);
+        assert_eq!(is_deleted, 1);
+
+        store
+            .upsert_auto_correction("forwarded", "perverted")
+            .expect("revive");
+        let active = store.list_active_auto_corrections().expect("list after revive");
+        assert_eq!(active, vec![("forwarded".into(), "perverted".into(), 1)]);
+    }
+
+    #[test]
+    fn increment_ngrams_writes_bigrams_and_trigrams() {
+        let file = NamedTempFile::new().expect("temp db");
+        let mut store = HistoryStore::open(file.path()).expect("open");
+
+        store
+            .increment_ngrams(&["the", "quick", "brown", "fox"])
+            .expect("increment");
+        store
+            .increment_ngrams(&["the", "quick", "brown"])
+            .expect("increment again");
+
+        let count = |prefix: &str, next: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT count FROM user_ngrams WHERE prefix_token = ?1 AND next_token = ?2",
+                    params![prefix, next],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0)
+        };
+
+        assert_eq!(count("the", "quick"), 2);
+        assert_eq!(count("quick", "brown"), 2);
+        assert_eq!(count("brown", "fox"), 1);
+        assert_eq!(count("the quick", "brown"), 2);
+        assert_eq!(count("quick brown", "fox"), 1);
+    }
+
+    #[test]
+    fn ngram_log_prob_uses_laplace_alpha_0_01() {
+        let file = NamedTempFile::new().expect("temp db");
+        let mut store = HistoryStore::open(file.path()).expect("open");
+
+        store
+            .increment_ngrams(&["cache", "cash"])
+            .expect("bigram");
+        // Distinct next_tokens: cash. V = 1. c(cache,cash)=1, c(cache,*)=1.
+        // P = (1 + 0.01) / (1 + 0.01 * 1) = 1.01 / 1.01 = 1.0
+        let seen = store.ngram_log_prob("cache", "cash").expect("seen");
+        assert!((seen - 0.0).abs() < 1e-5, "seen={seen}");
+
+        // Unseen next under known prefix: c=0. P = 0.01 / 1.01
+        let unseen = store.ngram_log_prob("cache", "miss").expect("unseen");
+        let expected = (0.01_f32 / 1.01).ln();
+        assert!((unseen - expected).abs() < 1e-5, "unseen={unseen} expected={expected}");
     }
 }

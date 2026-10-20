@@ -1323,7 +1323,10 @@ impl PipelineHandle {
             return Ok(());
         }
 
-        if self.is_listening() {
+        let use_tier2_stop = self.has_tier2_path();
+        // Without Tier-2, finalize trailing Tier-1 pre-edit as before.
+        // With Tier-2, decode only the uncommitted PCM tail instead (FR-ASR-7).
+        if self.is_listening() && !use_tier2_stop {
             let trailing_preedit = self
                 .inner
                 .ibus_engine
@@ -1341,7 +1344,7 @@ impl PipelineHandle {
             }
         }
 
-        let (capture, started, mode, cancel_flag, selection_context, clausal_commits) = {
+        let (capture, started, mode, cancel_flag, selection_context, clause_start) = {
             let mut st = self
                 .inner
                 .state
@@ -1354,7 +1357,7 @@ impl PipelineHandle {
             let capture = st.capture.take();
             let started = st.listen_started.take();
             let selection_context = st.selection_context.take();
-            let clausal_commits = std::mem::take(&mut st.clausal_commits);
+            let clause_start = st.clause_start_sample;
             st.awaiting_hold_release = false;
             st.dbus_state = SessionState::PROCESSING.to_string();
             (
@@ -1363,17 +1366,24 @@ impl PipelineHandle {
                 st.utterance_mode.clone(),
                 st.cancel.clone(),
                 selection_context,
-                clausal_commits,
+                clause_start,
             )
         };
 
         audio::play_cue("stop", self.inner.config.audio.sounds_enabled);
         self.emit_state(SessionState::PROCESSING).await;
 
+        let had_prior_clauses = self
+            .inner
+            .state
+            .lock()
+            .map(|st| !st.clausal_commits.is_empty())
+            .unwrap_or(false);
+
         let (raw_samples, device_rate) = match capture {
             Some(c) => c.stop().map_err(|e| e.to_string())?,
             None => {
-                if clausal_commits.is_empty() {
+                if !had_prior_clauses && !use_tier2_stop {
                     self.inner.processing.store(false, Ordering::SeqCst);
                     self.set_state(SessionState::IDLE).await;
                     return Ok(());
@@ -1404,6 +1414,26 @@ impl PipelineHandle {
             .history
             .retain_audio
             .then(|| samples_16k.clone());
+
+        if use_tier2_stop {
+            let tail = select_stop_tail_samples(&samples_16k, clause_start);
+            if !tail.is_empty() {
+                let next = samples_16k.len();
+                let _ = self.commit_clause_audio(tail, next, "").await;
+            }
+            if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+                ibus.hide_preedit();
+            }
+        }
+
+        let clausal_commits = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .map_err(|e| format!("state lock: {e}"))?;
+            std::mem::take(&mut st.clausal_commits)
+        };
 
         if !clausal_commits.is_empty() {
             if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
@@ -1446,6 +1476,15 @@ impl PipelineHandle {
             self.inner.processing.store(false, Ordering::SeqCst);
             self.set_state(SessionState::INSERTED).await;
             self.schedule_idle_after(Duration::from_millis(1200));
+            return Ok(());
+        }
+
+        // Tier-2 stop path already considered the clause tail — never fall back to
+        // full-buffer monolithic offline decode (would re-decode committed audio).
+        if use_tier2_stop {
+            info!("tier2 stop produced no text; returning to idle");
+            self.inner.processing.store(false, Ordering::SeqCst);
+            self.set_state(SessionState::IDLE).await;
             return Ok(());
         }
 
@@ -2490,6 +2529,12 @@ impl SilenceWatch {
 
 fn elapsed_since(now: Instant, then: Instant) -> Duration {
     now.checked_duration_since(then).unwrap_or(Duration::ZERO)
+}
+
+/// Stop-path PCM for Tier-2: only the uncommitted clause (`clause_start_sample..`), not the full buffer.
+fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> &[f32] {
+    let start = clause_start_sample.min(samples_16k.len());
+    &samples_16k[start..]
 }
 
 /// Clears the file-transcription flag when the call returns, including on error.
@@ -4148,6 +4193,94 @@ mod tests {
             !PipelineHandle::soft_ceiling_uses_tier1_text(true),
             "with Tier-2, soft ceiling must defer to clausal pause (ADR-0009)"
         );
+    }
+
+    #[test]
+    fn select_stop_tail_samples_uses_clause_cursor_not_full_buffer() {
+        let pcm = vec![0.5f32; 48_000]; // 3.0s @ 16 kHz
+        let clause_start = 40_000; // 2.5s already committed
+        let tail = select_stop_tail_samples(&pcm, clause_start);
+        assert_eq!(
+            tail.len(),
+            8_000,
+            "stop must decode only clause_start_sample.. tail, got {}",
+            tail.len()
+        );
+        assert!(
+            (tail.len() as u64) * 1000 / audio::TARGET_SAMPLE_RATE as u64 <= 1500,
+            "tail should be ≤1.5s for stop-latency budget"
+        );
+        assert!(select_stop_tail_samples(&pcm, pcm.len()).is_empty());
+        assert_eq!(select_stop_tail_samples(&pcm, 0).len(), pcm.len());
+        assert_eq!(select_stop_tail_samples(&pcm, 99_999).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn begin_stop_decodes_tier2_clause_tail_not_full_buffer_or_tier1_preedit() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        let seen_lens = Arc::new(Mutex::new(Vec::new()));
+        let seen_lens_c = Arc::clone(&seen_lens);
+
+        pipe.set_tier2_override(Arc::new(move |samples: &[f32]| {
+            seen_lens_c
+                .lock()
+                .expect("seen")
+                .push(samples.len());
+            Ok(format!("tail tier2 {} samples", samples.len()))
+        }));
+        assert!(pipe.has_tier2_path());
+
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            // Prior clause already committed; uncommitted tail is last 0.5s of a 2s buffer.
+            let pcm = vec![0.2f32; 32_000];
+            let clause_start = 24_000;
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.listen_started = Some(Instant::now());
+                st.clausal_commits.push("Already committed clause.".into());
+                st.clause_start_sample = clause_start;
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm.clone()));
+            }
+            // Tier-1 trailing pre-edit must NOT be committed as final when Tier-2 handles stop.
+            if let Ok(mut ibus) = pipe.inner.ibus_engine.lock() {
+                ibus.update_preedit("wrong tier one trailing", 22, true);
+            }
+
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(pipe.snapshot_props().expect("props").0, SessionState::INSERTED);
+
+            let lens = seen_lens.lock().expect("seen").clone();
+            assert_eq!(
+                lens,
+                vec![8_000],
+                "Tier-2 must see only clause tail (8k samples), not full 32k buffer: {lens:?}"
+            );
+
+            let commits = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert!(
+                commits.final_text.contains("Already committed clause."),
+                "prior clauses retained: {}",
+                commits.final_text
+            );
+            assert!(
+                commits.final_text.contains("tail tier2 8000 samples"),
+                "history must include Tier-2 tail text: {}",
+                commits.final_text
+            );
+            assert!(
+                !commits.final_text.to_lowercase().contains("wrong tier one"),
+                "must not finalize Tier-1 trailing pre-edit when Tier-2 path exists: {}",
+                commits.final_text
+            );
+            assert!(!pipe.ibus_engine_state().is_preedit_active());
+        })
+        .await;
     }
 }
 

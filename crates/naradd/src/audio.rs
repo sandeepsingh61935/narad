@@ -89,14 +89,14 @@ impl CaptureHandle {
 
     /// Stop capture and return mono samples at the capture rate.
     pub fn stop(mut self) -> Result<(Vec<f32>, i32)> {
-        // Brief drain pause so PipeWire flushes the final audio chunk through stdout.
-        // Fast-path when empty (hotkey bounce) or running integration test suites.
+        // Streaming path already pipes frames continuously — never sleep 250ms (FR-ASR-7).
+        // fast_drain kept for empty bounce / cargo tests / NARAD_TEST_FAST_DRAIN.
         let is_empty = self.samples.lock().map(|s| s.is_empty()).unwrap_or(true);
         let fast_drain = is_empty
             || std::env::var_os("CARGO_TARGET_TMPDIR").is_some()
             || std::env::var_os("NARAD_TEST_FAST_DRAIN").is_some();
-        if !fast_drain {
-            thread::sleep(Duration::from_millis(250));
+        if let Some(delay) = stop_drain_sleep(is_streaming_capture(), fast_drain) {
+            thread::sleep(delay);
         }
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
@@ -111,6 +111,43 @@ impl CaptureHandle {
             .clone();
         debug!(n = samples.len(), rate = self.sample_rate, "mic closed");
         Ok((samples, self.sample_rate))
+    }
+
+    /// Test double: preloaded PCM without `pw-record` (stop-path / pump unit tests).
+    #[cfg(test)]
+    pub fn stub_for_test(samples: Vec<f32>) -> Self {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stub capture child");
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            samples: Arc::new(Mutex::new(samples)),
+            rms_bits: Arc::new(AtomicU32::new(0f32.to_bits())),
+            sample_rate: TARGET_SAMPLE_RATE,
+            child,
+            reader: None,
+        }
+    }
+}
+
+/// Live dictation uses continuous frame piping (FR-ASR-7). Default on; set `NARAD_STREAMING=0` to force legacy drain sleep.
+pub(crate) fn is_streaming_capture() -> bool {
+    match std::env::var("NARAD_STREAMING") {
+        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
+}
+
+/// Drain sleep before killing `pw-record`. Streaming and test fast-drain never block.
+pub(crate) fn stop_drain_sleep(streaming: bool, fast_drain: bool) -> Option<Duration> {
+    if streaming || fast_drain {
+        None
+    } else {
+        Some(Duration::from_millis(250))
     }
 }
 
@@ -873,6 +910,46 @@ mod tests {
         (0..n_samples)
             .map(|i| (2.0 * PI * freq * (i as f32) / sample_rate).sin())
             .collect()
+    }
+
+    #[test]
+    fn streaming_stop_skips_250ms_drain_sleep() {
+        // Streaming path (FR-ASR-7 / stop latency): never floor on 250ms PipeWire drain.
+        assert_eq!(
+            stop_drain_sleep(true, false),
+            None,
+            "streaming capture must not sleep 250ms on stop"
+        );
+        assert_eq!(
+            stop_drain_sleep(true, true),
+            None,
+            "streaming + fast_drain still skips sleep"
+        );
+        // Keep legacy non-streaming drain and existing test fast_drain behavior.
+        assert_eq!(
+            stop_drain_sleep(false, true),
+            None,
+            "fast_drain (CARGO_TARGET_TMPDIR / NARAD_TEST_FAST_DRAIN / empty) stays instant"
+        );
+        assert_eq!(
+            stop_drain_sleep(false, false),
+            Some(Duration::from_millis(250)),
+            "legacy non-streaming without fast_drain retains 250ms flush"
+        );
+    }
+
+    #[test]
+    fn streaming_capture_stub_stop_returns_under_100ms() {
+        let handle = CaptureHandle::stub_for_test(vec![0.1f32; 3200]);
+        let t0 = Instant::now();
+        let (samples, rate) = handle.stop().expect("stub stop");
+        let elapsed = t0.elapsed();
+        assert_eq!(rate, TARGET_SAMPLE_RATE);
+        assert_eq!(samples.len(), 3200);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "streaming stop must not include 250ms drain sleep, got {elapsed:?}"
+        );
     }
 
     #[test]

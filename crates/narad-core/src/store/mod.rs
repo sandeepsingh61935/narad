@@ -486,26 +486,25 @@ impl HistoryStore {
     }
 
     /// Insert or increment an auto-learned correction pair (FR-VOC-3).
+    ///
+    /// Requires `UNIQUE(misrecognized_text, corrected_text)` (see
+    /// [`ensure_auto_corrections_unique`]). Soft-deleted rows revive with `count+1`.
     pub fn upsert_auto_correction(
         &mut self,
         misrecognized: &str,
         corrected: &str,
     ) -> Result<(), StoreError> {
         let last_used = now_millis()?;
-        let updated = self.conn.execute(
-            "UPDATE auto_corrections
-             SET count = count + 1, last_used = ?3, is_deleted = 0
-             WHERE misrecognized_text = ?1 AND corrected_text = ?2",
+        self.conn.execute(
+            "INSERT INTO auto_corrections (
+                misrecognized_text, corrected_text, count, last_used, is_deleted
+             ) VALUES (?1, ?2, 1, ?3, 0)
+             ON CONFLICT(misrecognized_text, corrected_text) DO UPDATE SET
+                count = count + 1,
+                last_used = excluded.last_used,
+                is_deleted = 0",
             params![misrecognized, corrected, last_used],
         )?;
-        if updated == 0 {
-            self.conn.execute(
-                "INSERT INTO auto_corrections (
-                    misrecognized_text, corrected_text, count, last_used, is_deleted
-                 ) VALUES (?1, ?2, 1, ?3, 0)",
-                params![misrecognized, corrected, last_used],
-            )?;
-        }
         Ok(())
     }
 
@@ -578,6 +577,14 @@ impl HistoryStore {
 
     /// Laplace-smoothed log P(next | prefix) with α = 0.01 (FR-VOC-4).
     ///
+    /// Number of rows in `user_ngrams` (Tier-2 rescoring gate).
+    pub fn user_ngram_row_count(&self) -> Result<i64, StoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM user_ngrams", [], |row| row.get(0))?;
+        Ok(n)
+    }
+
     /// `P = (c + α) / (c_prefix + α · V)` where `V` is `max(1, DISTINCT next_token)`.
     pub fn ngram_log_prob(&self, prefix: &str, next: &str) -> Result<f32, StoreError> {
         const ALPHA: f64 = 0.01;
@@ -967,6 +974,62 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         ",
     )?;
     ensure_kind_column(conn)?;
+    ensure_auto_corrections_unique(conn)?;
+    Ok(())
+}
+
+/// Deduplicate `auto_corrections` pairs then enforce UNIQUE (FR-VOC-3).
+///
+/// Safe for existing DBs that created the table without a unique constraint.
+fn ensure_auto_corrections_unique(conn: &Connection) -> Result<(), StoreError> {
+    let has_idx: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master
+         WHERE type = 'index' AND name = 'auto_corrections_pair_unique'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_idx {
+        return Ok(());
+    }
+
+    // Fold duplicate pairs onto the lowest id, then drop extras.
+    conn.execute_batch(
+        r"
+        UPDATE auto_corrections
+        SET
+          count = (
+            SELECT SUM(c2.count) FROM auto_corrections c2
+            WHERE c2.misrecognized_text = auto_corrections.misrecognized_text
+              AND c2.corrected_text = auto_corrections.corrected_text
+          ),
+          last_used = (
+            SELECT MAX(c2.last_used) FROM auto_corrections c2
+            WHERE c2.misrecognized_text = auto_corrections.misrecognized_text
+              AND c2.corrected_text = auto_corrections.corrected_text
+          ),
+          is_deleted = (
+            SELECT MIN(c2.is_deleted) FROM auto_corrections c2
+            WHERE c2.misrecognized_text = auto_corrections.misrecognized_text
+              AND c2.corrected_text = auto_corrections.corrected_text
+          )
+        WHERE id IN (
+          SELECT MIN(id) FROM auto_corrections
+          GROUP BY misrecognized_text, corrected_text
+          HAVING COUNT(*) > 1
+        );
+
+        DELETE FROM auto_corrections
+        WHERE id NOT IN (
+          SELECT keep_id FROM (
+            SELECT MIN(id) AS keep_id FROM auto_corrections
+            GROUP BY misrecognized_text, corrected_text
+          )
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS auto_corrections_pair_unique
+          ON auto_corrections(misrecognized_text, corrected_text);
+        ",
+    )?;
     Ok(())
 }
 
@@ -1817,6 +1880,78 @@ mod tests {
             .find(|(m, c, _)| m == "insake" && c == "avarice")
             .expect("avarice pair");
         assert_eq!(avarice.2, 1);
+
+        // Duplicate upsert must touch one row (UNIQUE + ON CONFLICT).
+        let row_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_corrections
+                 WHERE misrecognized_text = ?1 AND corrected_text = ?2",
+                params!["forwarded", "perverted"],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(row_count, 1, "duplicate upsert must not insert a second row");
+    }
+
+    #[test]
+    fn ensure_auto_corrections_unique_dedupes_legacy_duplicates() {
+        let file = NamedTempFile::new().expect("temp db");
+        {
+            let conn = Connection::open(file.path()).expect("open raw");
+            conn.execute_batch(
+                r"
+                CREATE TABLE auto_corrections (
+                    id INTEGER PRIMARY KEY,
+                    misrecognized_text TEXT NOT NULL,
+                    corrected_text TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    last_used INTEGER NOT NULL,
+                    is_deleted INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO auto_corrections
+                    (misrecognized_text, corrected_text, count, last_used, is_deleted)
+                VALUES
+                    ('forwarded', 'perverted', 1, 100, 0),
+                    ('forwarded', 'perverted', 2, 200, 0),
+                    ('insake', 'avarice', 1, 150, 0);
+                ",
+            )
+            .expect("seed dupes");
+        }
+
+        let store = HistoryStore::open(file.path()).expect("migrate open");
+        let forwarded_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_corrections
+                 WHERE misrecognized_text = 'forwarded' AND corrected_text = 'perverted'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(forwarded_count, 1);
+        let (count, last_used): (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT count, last_used FROM auto_corrections
+                 WHERE misrecognized_text = 'forwarded' AND corrected_text = 'perverted'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(count, 3, "dedupe should sum counts");
+        assert_eq!(last_used, 200);
+        let idx: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'auto_corrections_pair_unique'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("idx");
+        assert_eq!(idx, 1);
     }
 
     #[test]

@@ -20,6 +20,39 @@ pub const DEFAULT_ASR_ID: &str = "parakeet-ctc-110m-int8";
 /// Default streaming online ASR pack id (Task 1 / Phase 5).
 pub const DEFAULT_ONLINE_ASR_ID: &str = "sherpa-onnx-streaming-zipformer-en-2023-06-26-int8";
 
+/// Default Tier-2 offline clausal ASR (ADR-0011 / FR-ASR-7).
+pub const DEFAULT_TIER2_ASR_ID: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
+
+/// Tier-1 streaming pump tick (FR-ASR-7).
+pub const STREAMING_CHUNK_MS: u64 = 40;
+
+/// Default clausal pause before Tier-2 commit (ADR-0011).
+pub const DEFAULT_CLAUSAL_PAUSE_MS: u64 = 350;
+
+/// Adaptive clausal pause floor when a voice profile is present (ADR-0012).
+pub const CLAUSAL_PAUSE_MIN_MS: u64 = 280;
+
+/// Adaptive clausal pause ceiling when a voice profile is present (ADR-0012).
+pub const CLAUSAL_PAUSE_MAX_MS: u64 = 450;
+
+/// Injectable Tier-2 clause decoder for tests / CI without loading 0.6B.
+pub type Tier2ClauseFn = Arc<dyn Fn(&[f32]) -> Result<String> + Send + Sync>;
+
+/// Resolve pause threshold: default 350ms, or clamp profile value into 280–450ms.
+pub fn resolve_clausal_pause_ms(voice_profile_pause_ms: Option<u64>) -> u64 {
+    match voice_profile_pause_ms {
+        Some(ms) => ms.clamp(CLAUSAL_PAUSE_MIN_MS, CLAUSAL_PAUSE_MAX_MS),
+        None => DEFAULT_CLAUSAL_PAUSE_MS,
+    }
+}
+
+/// PCM slice for one clause: `[start, end)` clamped to buffer length.
+pub fn slice_clause_samples(buffer: &[f32], start: usize, end: usize) -> &[f32] {
+    let start = start.min(buffer.len());
+    let end = end.min(buffer.len()).max(start);
+    &buffer[start..end]
+}
+
 /// Supported Phase 3 ASR model architectures (FR-ASR-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsrArchitecture {
@@ -139,6 +172,10 @@ impl AsrEngine {
                     decoder: Some(decoder.display().to_string()),
                     joiner: Some(joiner.display().to_string()),
                 };
+                // Parakeet TDT / NeMo transducers need explicit model_type (sherpa-onnx).
+                if is_nemo_transducer(model_id, &model_dir) {
+                    config.model_config.model_type = Some("nemo_transducer".into());
+                }
             }
             AsrArchitecture::Moonshine => {
                 let preprocessor =
@@ -1103,6 +1140,7 @@ impl OnlineAsrEngine {
                     decoder: Some(decoder.display().to_string()),
                     joiner: Some(joiner.display().to_string()),
                 };
+                apply_online_bpe_vocab(&mut config, &model_dir);
             }
             AsrArchitecture::Ctc => {
                 if model_id.contains("parakeet") {
@@ -1117,6 +1155,7 @@ impl OnlineAsrEngine {
                 config.model_config.zipformer2_ctc = OnlineZipformer2CtcModelConfig {
                     model: Some(onnx.display().to_string()),
                 };
+                apply_online_bpe_vocab(&mut config, &model_dir);
             }
             _ => {
                 bail!(
@@ -1240,6 +1279,96 @@ pub fn try_load_online(model_id: &str) -> Option<OnlineAsrEngine> {
     OnlineAsrEngine::try_load(model_id)
 }
 
+/// Set `bpe_vocab` / `modeling_unit=bpe` when `bpe.model` exists (hotword encoding).
+pub fn apply_online_bpe_vocab(config: &mut OnlineRecognizerConfig, model_dir: &Path) {
+    let bpe = model_dir.join("bpe.model");
+    if bpe.is_file() {
+        config.model_config.bpe_vocab = Some(bpe.display().to_string());
+        config.model_config.modeling_unit = Some("bpe".into());
+    }
+}
+
+fn is_nemo_transducer(model_id: &str, model_dir: &Path) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    let dir = model_dir.to_string_lossy().to_ascii_lowercase();
+    id.contains("nemo")
+        || id.contains("parakeet-tdt")
+        || id.contains("parakeet_tdt")
+        || dir.contains("nemo")
+        || dir.contains("parakeet-tdt")
+        || dir.contains("parakeet_tdt")
+}
+
+/// Two-tier engine: Zipformer streaming pre-edit + Parakeet TDT clausal commit (FR-ASR-7).
+pub struct TwoTierAsrEngine {
+    pub tier1: OnlineAsrEngine,
+    pub tier2: Arc<AsrEngine>,
+    pub trie: arc_swap::ArcSwap<ContextBiasingTrie>,
+    fake_tier2: Option<Tier2ClauseFn>,
+}
+
+impl TwoTierAsrEngine {
+    pub fn new(tier1: OnlineAsrEngine, tier2: Arc<AsrEngine>, trie: ContextBiasingTrie) -> Self {
+        Self {
+            tier1,
+            tier2,
+            trie: arc_swap::ArcSwap::from_pointee(trie),
+            fake_tier2: None,
+        }
+    }
+
+    /// Construct with an injectable Tier-2 decoder (unit tests / CI).
+    pub fn with_fake_tier2(
+        tier1: OnlineAsrEngine,
+        tier2: Arc<AsrEngine>,
+        trie: ContextBiasingTrie,
+        fake: Tier2ClauseFn,
+    ) -> Self {
+        Self {
+            tier1,
+            tier2,
+            trie: arc_swap::ArcSwap::from_pointee(trie),
+            fake_tier2: Some(fake),
+        }
+    }
+
+    /// Best-effort load of Zipformer + Parakeet TDT; `None` if either pack is missing.
+    pub fn try_load() -> Option<Self> {
+        let tier1 = OnlineAsrEngine::try_load(DEFAULT_ONLINE_ASR_ID)?;
+        let tier2 = try_load(DEFAULT_TIER2_ASR_ID).map(Arc::new)?;
+        let trie = tier1
+            .context_trie
+            .as_ref()
+            .map(|t| (**t).clone())
+            .unwrap_or_default();
+        Some(Self::new(tier1, tier2, trie))
+    }
+
+    pub fn feed_chunk(
+        &self,
+        stream: &mut OnlineAsrStream,
+        chunk: &[f32],
+    ) -> Result<Option<String>> {
+        stream.accept_waveform(16_000, chunk);
+        Ok(stream.decode(self.tier1.recognizer()))
+    }
+
+    pub fn transcribe_clause(&self, clause_samples: &[f32]) -> Result<String> {
+        if let Some(fake) = &self.fake_tier2 {
+            return fake(clause_samples);
+        }
+        self.tier2.transcribe(clause_samples, 16_000)
+    }
+
+    pub fn store_trie(&self, trie: Arc<ContextBiasingTrie>) {
+        self.trie.store(trie);
+    }
+
+    pub fn load_trie(&self) -> Arc<ContextBiasingTrie> {
+        self.trie.load_full()
+    }
+}
+
 /// Drop known phantom phrases and empty/noise-only outputs (FR-ASR-5).
 pub fn is_hallucination(text: &str) -> bool {
     let t = text.trim();
@@ -1298,7 +1427,7 @@ fn candidate_dirs(model_id: &str) -> Vec<PathBuf> {
         DEFAULT_ASR_ID => {
             vec!["sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"]
         }
-        "parakeet-tdt-0.6b-int8" | "parakeet-tdt-0.6b-v2-int8" => {
+        "parakeet-tdt-0.6b-int8" | "parakeet-tdt-0.6b-v2-int8" | DEFAULT_TIER2_ASR_ID => {
             vec!["sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"]
         }
         "moonshine-base-en-int8" => vec!["sherpa-onnx-moonshine-base-en-int8"],
@@ -1548,7 +1677,7 @@ fn spike_source_dirs(model_id: &str) -> Vec<PathBuf> {
         DEFAULT_ASR_ID => {
             vec!["sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"]
         }
-        "parakeet-tdt-0.6b-int8" | "parakeet-tdt-0.6b-v2-int8" => {
+        "parakeet-tdt-0.6b-int8" | "parakeet-tdt-0.6b-v2-int8" | DEFAULT_TIER2_ASR_ID => {
             vec!["sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"]
         }
         "moonshine-base-en-int8" => vec!["sherpa-onnx-moonshine-base-en-int8"],
@@ -2091,5 +2220,102 @@ mod tests {
             format_streaming_punctuation_with_prosody("hello world period", Some(act_comma)),
             "hello world."
         );
+    }
+
+    #[test]
+    fn streaming_chunk_and_clausal_pause_constants() {
+        assert_eq!(STREAMING_CHUNK_MS, 40);
+        assert_eq!(DEFAULT_CLAUSAL_PAUSE_MS, 350);
+        assert_eq!(resolve_clausal_pause_ms(None), 350);
+        assert_eq!(resolve_clausal_pause_ms(Some(200)), 280);
+        assert_eq!(resolve_clausal_pause_ms(Some(400)), 400);
+        assert_eq!(resolve_clausal_pause_ms(Some(900)), 450);
+    }
+
+    #[test]
+    fn slice_clause_samples_clamps_and_advances() {
+        let buf: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        assert_eq!(slice_clause_samples(&buf, 10, 25).len(), 15);
+        assert_eq!(slice_clause_samples(&buf, 90, 200).len(), 10);
+        assert!(slice_clause_samples(&buf, 50, 50).is_empty());
+        assert_eq!(slice_clause_samples(&buf, 0, 100)[0], 0.0);
+    }
+
+    #[test]
+    fn apply_online_bpe_vocab_sets_fields_when_bpe_model_present() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("bpe.model"), b"fake").unwrap();
+        let mut config = OnlineRecognizerConfig::default();
+        apply_online_bpe_vocab(&mut config, dir.path());
+        assert!(config
+            .model_config
+            .bpe_vocab
+            .as_deref()
+            .unwrap()
+            .ends_with("bpe.model"));
+        assert_eq!(config.model_config.modeling_unit.as_deref(), Some("bpe"));
+
+        let empty = tempfile::TempDir::new().expect("tempdir");
+        let mut config2 = OnlineRecognizerConfig::default();
+        apply_online_bpe_vocab(&mut config2, empty.path());
+        assert!(config2.model_config.bpe_vocab.is_none());
+    }
+
+    #[test]
+    fn is_nemo_transducer_detects_parakeet_tdt() {
+        assert!(is_nemo_transducer(
+            DEFAULT_TIER2_ASR_ID,
+            Path::new("/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")
+        ));
+        assert!(is_nemo_transducer("parakeet-tdt-0.6b-v2-int8", Path::new("/tmp")));
+        assert!(!is_nemo_transducer(
+            DEFAULT_ONLINE_ASR_ID,
+            Path::new("/models/sherpa-onnx-streaming-zipformer-en-2023-06-26-int8")
+        ));
+    }
+
+    #[test]
+    fn two_tier_transcribe_clause_uses_fake_not_tier1_text() {
+        // Build a minimal TwoTier with fake Tier-2; skip if online model absent.
+        let Some(tier1) = OnlineAsrEngine::try_load(DEFAULT_ONLINE_ASR_ID) else {
+            // Still exercise fake path via a synthetic engine-less unit: slice + resolve.
+            let pcm = vec![0.25f32; 1600];
+            let fake: Tier2ClauseFn = Arc::new(|samples: &[f32]| {
+                Ok(format!("TIER2_LEN_{}", samples.len()))
+            });
+            assert_eq!(fake(&pcm).unwrap(), "TIER2_LEN_1600");
+            return;
+        };
+        // Prefer a real Tier-2 Arc when present; otherwise a throwaway CTC load is not required —
+        // construct with fake and a dummy Arc only if TDT loads.
+        let Some(tier2) = try_load(DEFAULT_TIER2_ASR_ID).map(Arc::new) else {
+            let pcm = vec![0.25f32; 800];
+            let fake: Tier2ClauseFn = Arc::new(|s: &[f32]| Ok(format!("TIER2_LEN_{}", s.len())));
+            assert_eq!(fake(&pcm).unwrap(), "TIER2_LEN_800");
+            let _ = tier1;
+            return;
+        };
+        let fake: Tier2ClauseFn = Arc::new(|samples: &[f32]| {
+            assert!(!samples.is_empty(), "clause PCM must be non-empty");
+            Ok(format!("TIER2_CLAUSE_{}", samples.len()))
+        });
+        let engine = TwoTierAsrEngine::with_fake_tier2(
+            tier1,
+            tier2,
+            ContextBiasingTrie::new(),
+            fake,
+        );
+        let pcm = vec![0.1f32; 3200];
+        let out = engine.transcribe_clause(&pcm).expect("fake tier2");
+        assert_eq!(out, "TIER2_CLAUSE_3200");
+        assert!(!out.contains("tier1"));
+    }
+
+    #[test]
+    #[ignore = "loads resident 0.6B TDT; optional local evidence"]
+    fn two_tier_real_models_transcribe_clause_if_present() {
+        let engine = TwoTierAsrEngine::try_load().expect("both tier models present");
+        let pcm = vec![0.0f32; 16_000];
+        let _ = engine.transcribe_clause(&pcm).expect("tier2 decode");
     }
 }

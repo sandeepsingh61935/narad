@@ -30,6 +30,7 @@ enumflags2 = "0.7"
 futures-util = "0.3"
 reis = "0.7"
 sherpa-onnx = "1.13.8"
+arc-swap = "1"
 
 [dev-dependencies]
 tempfile = "3"

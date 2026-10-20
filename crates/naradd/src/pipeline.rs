@@ -10,7 +10,7 @@ use narad_dbus::{SessionState, OBJECT_PATH};
 use tracing::{info, trace, warn};
 use zbus::Connection;
 
-use crate::asr::{self, AsrEngine};
+use crate::asr::{self, AsrEngine, Tier2ClauseFn, TwoTierAsrEngine};
 use crate::audio::{self, CaptureHandle};
 use crate::config::NaradConfig;
 use crate::denoise;
@@ -91,6 +91,8 @@ struct SessionRuntime {
     selection_context: Option<String>,
     /// Accumulated clausal commits during streaming dictation (ADR-0004).
     clausal_commits: Vec<String>,
+    /// Sample index where the current uncommitted clause begins (FR-ASR-7).
+    clause_start_sample: usize,
 }
 
 struct PipelineInner {
@@ -99,6 +101,10 @@ struct PipelineInner {
     store: Mutex<HistoryStore>,
     asr: Mutex<Option<AsrEngine>>,
     online_asr: Mutex<Option<crate::asr::OnlineAsrEngine>>,
+    /// Zipformer + Parakeet TDT when both packs are resident (FR-ASR-7).
+    two_tier: Mutex<Option<TwoTierAsrEngine>>,
+    /// Test/CI injectable Tier-2 clause decoder (takes precedence when set).
+    tier2_override: Mutex<Option<Tier2ClauseFn>>,
     ibus_engine: Mutex<crate::ibus::IbusEngineState>,
     wake_spotter: Mutex<Option<WakeWordSpotter>>,
     last_activity: Mutex<Instant>,
@@ -137,7 +143,29 @@ impl PipelineHandle {
         } else {
             None
         };
-        let online_asr = crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID);
+        // Skip eager 0.6B Tier-2 load under unit tests (CI); inject via set_tier2_override.
+        let (online_asr, two_tier) = if cfg!(test) {
+            (
+                crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID),
+                None,
+            )
+        } else {
+            match (
+                crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID),
+                crate::asr::try_load(crate::asr::DEFAULT_TIER2_ASR_ID).map(Arc::new),
+            ) {
+                (Some(tier1), Some(tier2)) => {
+                    let trie = tier1
+                        .context_trie
+                        .as_ref()
+                        .map(|t| (**t).clone())
+                        .unwrap_or_default();
+                    (None, Some(TwoTierAsrEngine::new(tier1, tier2, trie)))
+                }
+                (Some(tier1), None) => (Some(tier1), None),
+                (None, _) => (None, None),
+            }
+        };
         Self {
             inner: Arc::new(PipelineInner {
                 config: config.clone(),
@@ -162,10 +190,13 @@ impl PipelineHandle {
                     outcome_detail: String::new(),
                     selection_context: None,
                     clausal_commits: Vec::new(),
+                    clause_start_sample: 0,
                 }),
                 store: Mutex::new(store),
                 asr: Mutex::new(asr),
                 online_asr: Mutex::new(online_asr),
+                two_tier: Mutex::new(two_tier),
+                tier2_override: Mutex::new(None),
                 ibus_engine: Mutex::new(crate::ibus::IbusEngineState::new()),
                 wake_spotter: Mutex::new(wake_spotter),
                 last_activity: Mutex::new(Instant::now()),
@@ -429,6 +460,96 @@ impl PipelineHandle {
             st.clausal_commits.push(raw_clean.clone());
         }
         Some(raw_clean)
+    }
+
+    /// Sample index where the current uncommitted clause begins.
+    pub fn clause_start_sample(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .map(|st| st.clause_start_sample)
+            .unwrap_or(0)
+    }
+
+    /// Default 350ms; clamps voice-profile override into 280–450ms when provided.
+    pub fn clausal_pause_threshold(&self) -> Duration {
+        let profile_ms = self.read_voice_profile_pause_ms();
+        Duration::from_millis(asr::resolve_clausal_pause_ms(profile_ms))
+    }
+
+    fn read_voice_profile_pause_ms(&self) -> Option<u64> {
+        let path = crate::paths::resolve_data_dir()?.join("voice_profile.json");
+        let raw = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v.get("clausal_pause_ms")
+            .and_then(|x| x.as_u64())
+            .or_else(|| v.get("pause_ms").and_then(|x| x.as_u64()))
+    }
+
+    fn has_tier2_path(&self) -> bool {
+        self.inner
+            .tier2_override
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+            || self
+                .inner
+                .two_tier
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+    }
+
+    /// Install injectable Tier-2 decoder (tests/CI without loading 0.6B).
+    pub fn set_tier2_override(&self, f: Tier2ClauseFn) {
+        if let Ok(mut g) = self.inner.tier2_override.lock() {
+            *g = Some(f);
+        }
+    }
+
+    /// Tier-2 PCM clause commit: never uses Tier-1 hypothesis as final text (FR-ASR-7).
+    /// Advances `clause_start_sample` to `next_cursor` after a successful commit.
+    pub async fn commit_clause_audio(
+        &self,
+        clause_samples: &[f32],
+        next_cursor: usize,
+        _tier1_hypothesis: &str,
+    ) -> Option<String> {
+        if clause_samples.is_empty() {
+            return None;
+        }
+        let text = self
+            .transcribe_clause_pcm(clause_samples.to_vec())
+            .await
+            .ok()?;
+        let committed = self.commit_clause(&text).await?;
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.clause_start_sample = next_cursor;
+        }
+        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            ibus.hide_preedit();
+        }
+        Some(committed)
+    }
+
+    async fn transcribe_clause_pcm(&self, samples: Vec<f32>) -> anyhow::Result<String> {
+        if let Ok(guard) = self.inner.tier2_override.lock() {
+            if let Some(f) = guard.as_ref() {
+                return f(&samples);
+            }
+        }
+        let tier2 = self
+            .inner
+            .two_tier
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|tt| Arc::clone(&tt.tier2)));
+        if let Some(engine) = tier2 {
+            return tokio::task::spawn_blocking(move || engine.transcribe(&samples, 16_000))
+                .await
+                .map_err(|e| anyhow::anyhow!("tier2 join: {e}"))?;
+        }
+        anyhow::bail!("no Tier-2 clause decoder available")
     }
 
     pub fn is_listening(&self) -> bool {
@@ -700,6 +821,7 @@ impl PipelineHandle {
                 return Ok(());
             }
             st.clausal_commits.clear();
+            st.clause_start_sample = 0;
             if let Some(m) = mode {
                 if !m.is_empty() {
                     if m == "selection" {
@@ -874,20 +996,76 @@ impl PipelineHandle {
         trie.into_shared()
     }
 
+    fn create_online_stream(&self) -> Option<crate::asr::OnlineAsrStream> {
+        if let Ok(mut tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_mut() {
+                return engine.tier1.create_stream().ok();
+            }
+        }
+        let asr_guard = self.inner.online_asr.lock().ok()?;
+        asr_guard.as_ref()?.create_stream().ok()
+    }
+
+    fn reset_online_stream(&self, stream: &mut crate::asr::OnlineAsrStream) {
+        if let Ok(tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_ref() {
+                stream.reset(engine.tier1.recognizer());
+                return;
+            }
+        }
+        if let Ok(asr_guard) = self.inner.online_asr.lock() {
+            if let Some(engine) = asr_guard.as_ref() {
+                stream.reset(engine.recognizer());
+            }
+        }
+    }
+
+    fn decode_online_stream(&self, stream: &mut crate::asr::OnlineAsrStream) -> Option<String> {
+        if let Ok(tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_ref() {
+                return stream.decode(engine.tier1.recognizer());
+            }
+        }
+        let asr_guard = self.inner.online_asr.lock().ok()?;
+        stream.decode(asr_guard.as_ref()?.recognizer())
+    }
+
+    fn set_online_context_trie(&self, trie: Arc<crate::asr::ContextBiasingTrie>) {
+        if let Ok(mut tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_mut() {
+                engine.store_trie(Arc::clone(&trie));
+                engine.tier1.set_context_trie(Arc::clone(&trie));
+                return;
+            }
+        }
+        if let Ok(mut asr_guard) = self.inner.online_asr.lock() {
+            if let Some(engine) = asr_guard.as_mut() {
+                engine.set_context_trie(trie);
+            }
+        }
+    }
+
+    /// Slice capture PCM `[clause_start_sample, scanned)` for Tier-2 commit.
+    fn copy_clause_pcm(&self, scanned: usize) -> Option<(Vec<f32>, usize, usize)> {
+        let st = self.inner.state.lock().ok()?;
+        let start = st.clause_start_sample;
+        let capture = st.capture.as_ref()?;
+        let (from_start, end) = capture.copy_from(start);
+        let end = end.min(scanned).max(start);
+        let len = end.saturating_sub(start).min(from_start.len());
+        Some((from_start[..len].to_vec(), start, end))
+    }
+
     /// Pumps audio frames incrementally into OnlineAsrStream and emits PartialTranscript.
     fn spawn_streaming_pump(&self, listen_gen: u64) {
         let handle = self.clone();
         tokio::spawn(async move {
             let mut scanned = 0;
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(
+                asr::STREAMING_CHUNK_MS,
+            ));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let stream_slot = {
-                let asr_guard = handle.inner.online_asr.lock().ok();
-                asr_guard
-                    .as_ref()
-                    .and_then(|g| g.as_ref().and_then(|engine| engine.create_stream().ok()))
-            };
-            let Some(mut stream) = stream_slot else {
+            let Some(mut stream) = handle.create_online_stream() else {
                 return;
             };
 
@@ -910,13 +1088,10 @@ impl PipelineHandle {
                 .and_then(|st| st.focused_app.clone());
             let mut last_focused_app = initial_app.clone();
 
-            let shared_trie = PipelineHandle::build_context_trie(&handle.inner.config, initial_app.as_deref());
+            let shared_trie =
+                PipelineHandle::build_context_trie(&handle.inner.config, initial_app.as_deref());
             stream.set_context_trie(Arc::clone(&shared_trie));
-            if let Ok(mut asr_guard) = handle.inner.online_asr.lock() {
-                if let Some(engine) = asr_guard.as_mut() {
-                    engine.set_context_trie(Arc::clone(&shared_trie));
-                }
-            }
+            handle.set_online_context_trie(Arc::clone(&shared_trie));
             if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
                 ibus.set_terminal(handle.focused_is_terminal());
             }
@@ -930,20 +1105,17 @@ impl PipelineHandle {
                     break;
                 }
 
-                // Check for physical key event arbitration stream reset
-                if handle.inner.stream_reset_requested.swap(false, Ordering::SeqCst) {
-                    let asr_guard = handle.inner.online_asr.lock().ok();
-                    if let Some(ref g) = asr_guard {
-                        if let Some(ref engine) = **g {
-                            stream.reset(engine.recognizer());
-                        }
-                    }
+                if handle
+                    .inner
+                    .stream_reset_requested
+                    .swap(false, Ordering::SeqCst)
+                {
+                    handle.reset_online_stream(&mut stream);
                     prosody_tracker.reset();
                     current_hypothesis.clear();
                     last_partial.clear();
                 }
 
-                // Dynamic Context Biasing Trie refresh if focused_app changed (ADR-0003)
                 let current_app = handle
                     .inner
                     .state
@@ -952,13 +1124,12 @@ impl PipelineHandle {
                     .and_then(|st| st.focused_app.clone());
                 if current_app != last_focused_app {
                     last_focused_app = current_app.clone();
-                    let shared = PipelineHandle::build_context_trie(&handle.inner.config, current_app.as_deref());
+                    let shared = PipelineHandle::build_context_trie(
+                        &handle.inner.config,
+                        current_app.as_deref(),
+                    );
                     stream.set_context_trie(Arc::clone(&shared));
-                    if let Ok(mut asr_guard) = handle.inner.online_asr.lock() {
-                        if let Some(engine) = asr_guard.as_mut() {
-                            engine.set_context_trie(Arc::clone(&shared));
-                        }
-                    }
+                    handle.set_online_context_trie(shared);
                     if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
                         ibus.set_terminal(handle.focused_is_terminal());
                     }
@@ -982,13 +1153,7 @@ impl PipelineHandle {
                         }
                     }
                     stream.accept_waveform(audio::TARGET_SAMPLE_RATE as u32, &poll.fresh);
-                    let partial = {
-                        let asr_guard = handle.inner.online_asr.lock().ok();
-                        asr_guard.as_ref().and_then(|g| {
-                            g.as_ref().and_then(|engine| stream.decode(engine.recognizer()))
-                        })
-                    };
-                    if let Some(partial) = partial {
+                    if let Some(partial) = handle.decode_online_stream(&mut stream) {
                         if !partial.is_empty() {
                             current_hypothesis = partial.clone();
                             if partial != last_partial {
@@ -1006,13 +1171,7 @@ impl PipelineHandle {
                     if silence_dur > Duration::ZERO {
                         stream.feed_prosodic_pause(silence_dur);
                         if !current_hypothesis.is_empty() {
-                            let partial = {
-                                let asr_guard = handle.inner.online_asr.lock().ok();
-                                asr_guard.as_ref().and_then(|g| {
-                                    g.as_ref().and_then(|engine| stream.decode(engine.recognizer()))
-                                })
-                            };
-                            if let Some(partial) = partial {
+                            if let Some(partial) = handle.decode_online_stream(&mut stream) {
                                 if !partial.is_empty() && partial != last_partial {
                                     current_hypothesis = partial.clone();
                                     last_partial = partial.clone();
@@ -1027,59 +1186,71 @@ impl PipelineHandle {
                     }
                 }
 
-                // Clausal Pause Auto-Commit & Syntactic Pre-edit Soft Ceiling (ADR-0009):
                 let silence_dur = prosody_tracker.silence_duration();
                 let word_count = current_hypothesis.split_whitespace().count();
-                let clausal_pause = silence_dur >= Duration::from_millis(2000);
+                let pause_threshold = handle.clausal_pause_threshold();
+                let clausal_pause = silence_dur >= pause_threshold;
+                let has_tier2 = handle.has_tier2_path();
 
-                // Syntactic Pre-edit Soft Ceiling: when uncommitted pre-edit exceeds 20 words,
-                // check for terminal punctuation ('.' or '?') and commit the completed sentence,
-                // retaining subsequent clauses without destroying decoder context (ADR-0009, ADR-0010).
+                // Soft ceiling (ADR-0009): with Tier-2, commit via PCM; else Tier-1 text path.
                 let mut sentence_split = None;
                 if word_count >= 20 {
                     if let Some(pos) = current_hypothesis.rfind(|c| c == '.' || c == '?') {
                         let completed = current_hypothesis[..=pos].trim().to_string();
                         let subsequent = current_hypothesis[pos + 1..].trim().to_string();
-                        // Only commit if subsequent speech exists or silence confirms end of sentence
-                        if !completed.is_empty() && (!subsequent.is_empty() || silence_dur >= Duration::from_millis(1500)) {
+                        if !completed.is_empty()
+                            && (!subsequent.is_empty()
+                                || silence_dur >= Duration::from_millis(1500))
+                        {
                             sentence_split = Some((completed, subsequent));
                         }
                     }
                 }
 
                 if let Some((completed, subsequent)) = sentence_split {
-                    handle.commit_clause(&completed).await;
-                    // Pre-edit buffer pruning is non-destructive: DO NOT reset the underlying streaming ASR decoder!
-                    // Resetting stream here destroys acoustic lookahead and context (ADR-0010).
-                    if subsequent.is_empty() {
-                        prosody_tracker.reset();
-                        current_hypothesis.clear();
-                        last_partial.clear();
+                    if has_tier2 {
+                        if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
+                            let _ = handle
+                                .commit_clause_audio(&pcm, end, &completed)
+                                .await;
+                            handle.reset_online_stream(&mut stream);
+                            prosody_tracker.reset();
+                            current_hypothesis.clear();
+                            last_partial.clear();
+                        }
                     } else {
-                        current_hypothesis = subsequent.clone();
-                        last_partial = subsequent.clone();
-                        if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                            ibus.update_preedit(&subsequent, subsequent.len() as u32, true);
+                        handle.commit_clause(&completed).await;
+                        if subsequent.is_empty() {
+                            prosody_tracker.reset();
+                            current_hypothesis.clear();
+                            last_partial.clear();
+                        } else {
+                            current_hypothesis = subsequent.clone();
+                            last_partial = subsequent.clone();
+                            if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
+                                ibus.update_preedit(&subsequent, subsequent.len() as u32, true);
+                            }
                         }
                     }
                 } else if clausal_pause && !current_hypothesis.trim().is_empty() {
-                    let clause_raw = current_hypothesis.clone();
-                    handle.commit_clause(&clause_raw).await;
-
-                    // Reset streaming decoder state and prosody tracker while remaining in LISTENING
-                    let asr_guard = handle.inner.online_asr.lock().ok();
-                    if let Some(ref g) = asr_guard {
-                        if let Some(ref engine) = **g {
-                            stream.reset(engine.recognizer());
+                    if has_tier2 {
+                        if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
+                            let hyp = current_hypothesis.clone();
+                            let _ = handle.commit_clause_audio(&pcm, end, &hyp).await;
+                            handle.reset_online_stream(&mut stream);
+                            prosody_tracker.reset();
+                            current_hypothesis.clear();
+                            last_partial.clear();
                         }
+                    } else {
+                        // No Tier-2: keep pre-edit; do not commit Tier-1 as final (FR-ASR-7).
+                        warn!(
+                            "clausal pause without Tier-2; deferring commit until stop/offline path"
+                        );
                     }
-                    prosody_tracker.reset();
-                    current_hypothesis.clear();
-                    last_partial.clear();
                 }
             }
 
-            // On pump exit: prosody_tracker.reset(), ibus.hide_preedit()
             prosody_tracker.reset();
             if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
                 ibus.hide_preedit();
@@ -1099,6 +1270,7 @@ impl PipelineHandle {
             st.awaiting_hold_release = false;
             st.selection_context = None;
             st.clausal_commits.clear();
+            st.clause_start_sample = 0;
             st.capture.take()
         };
         drop(capture);
@@ -1215,10 +1387,17 @@ impl PipelineHandle {
             };
             let online_model_id = self
                 .inner
-                .online_asr
+                .two_tier
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                .and_then(|g| g.as_ref().map(|e| e.tier1.model_id.clone()))
+                .or_else(|| {
+                    self.inner
+                        .online_asr
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                })
                 .unwrap_or_else(|| crate::asr::DEFAULT_ONLINE_ASR_ID.to_string());
             let history_id = self.record_entry(
                 kind,
@@ -1285,7 +1464,17 @@ impl PipelineHandle {
                     .map_err(|e| e.to_string())
                     .map(|t| Some((t, target_model_id))),
                 None => {
-                    // Fall back to online_asr if offline asr is not available
+                    if let Ok(guard) = asr_slot.two_tier.lock() {
+                        if let Some(ref tt) = *guard {
+                            match tt.transcribe_clause(&decode_samples) {
+                                Ok(text) => {
+                                    return Ok(Some((text, tt.tier2.model_id.clone())));
+                                }
+                                Err(e) => warn!(error = %e, "fallback two-tier clause transcribe failed"),
+                            }
+                        }
+                    }
+                    // Fall back to online_asr if offline asr / Tier-2 is not available
                     if let Ok(guard) = asr_slot.online_asr.lock() {
                         if let Some(ref online) = *guard {
                             match online.transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE) {
@@ -3791,6 +3980,74 @@ mod tests {
                 .expect("entry");
             assert_eq!(entry.final_text, "First clause of text. Second clause follows.");
             assert_eq!(entry.asr_model, crate::asr::DEFAULT_ONLINE_ASR_ID);
+        })
+        .await;
+    }
+
+    #[test]
+    fn clausal_pause_threshold_defaults_to_350ms() {
+        let (_dir, pipe) = test_pipe();
+        assert_eq!(
+            pipe.clausal_pause_threshold(),
+            Duration::from_millis(asr::DEFAULT_CLAUSAL_PAUSE_MS)
+        );
+        assert_eq!(asr::STREAMING_CHUNK_MS, 40);
+    }
+
+    #[tokio::test]
+    async fn clausal_pause_commits_tier2_text_and_advances_clause_cursor() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+
+        pipe.set_tier2_override(Arc::new(|samples: &[f32]| {
+            assert!(
+                !samples.is_empty(),
+                "Tier-2 must receive clause PCM, not Tier-1 text alone"
+            );
+            Ok(format!("Tier2 clause of {} samples.", samples.len()))
+        }));
+        assert!(pipe.has_tier2_path());
+        assert_eq!(pipe.clause_start_sample(), 0);
+
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.clause_start_sample = 0;
+            }
+
+            let tier1_hypothesis = "wrong tier one hypothesis";
+            let pcm = vec![0.2f32; 6400]; // 400ms @ 16 kHz
+            let committed = pipe
+                .commit_clause_audio(&pcm, pcm.len(), tier1_hypothesis)
+                .await
+                .expect("tier2 commit");
+
+            assert!(
+                committed.contains("Tier2 clause"),
+                "final commit must be Tier-2 text, got {committed}"
+            );
+            assert!(
+                !committed.contains("wrong tier one"),
+                "must not commit Tier-1 hypothesis as final"
+            );
+            assert_eq!(pipe.clause_start_sample(), pcm.len());
+            assert_eq!(
+                pipe.clausal_commits(),
+                vec![format!("Tier2 clause of {} samples.", pcm.len())]
+            );
+
+            // Second clause advances cursor again
+            let pcm2 = vec![0.1f32; 1600];
+            let next = pipe.clause_start_sample() + pcm2.len();
+            let committed2 = pipe
+                .commit_clause_audio(&pcm2, next, "another tier1 draft")
+                .await
+                .expect("second tier2 commit");
+            assert!(committed2.contains("Tier2 clause of 1600"));
+            assert_eq!(pipe.clause_start_sample(), next);
+            assert_eq!(pipe.clausal_commits().len(), 2);
         })
         .await;
     }

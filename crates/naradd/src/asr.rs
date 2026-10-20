@@ -294,10 +294,16 @@ impl AsrEngine {
     }
 }
 
-/// Dynamic hotword boost weights (ADR-0003, spec §1).
+/// Dynamic hotword boost weights (ADR-0003 / ADR-0012).
+pub const AUTO_CORRECTIONS_BOOST: f32 = 3.0;
 pub const CUSTOM_DICT_BOOST: f32 = 2.5;
 pub const APP_PROFILE_BOOST: f32 = 1.5;
+/// Screen / AT-SPI context tokens (FR-CTX-4); same magnitude as app-profile.
+pub const SCREEN_CONTEXT_BOOST: f32 = 1.5;
 pub const WINDOW_TITLE_BOOST: f32 = 1.0;
+
+/// N-gram interpolation weight λ for Tier-2 rescoring (ADR-0012).
+pub const USER_NGRAM_LAMBDA: f32 = 0.20;
 
 #[derive(Debug, Clone, Default)]
 struct TrieNode {
@@ -530,7 +536,6 @@ impl ContextBiasingTrie {
     }
 
     /// Phrases registered in this Trie.
-    #[allow(dead_code)]
     pub fn phrases(&self) -> &[(String, f32)] {
         &self.phrases
     }
@@ -588,6 +593,71 @@ impl ContextBiasingTrie {
             }
         }
     }
+}
+
+/// Rebuild joiner trie from store + screen/title context (Pillar 2, FR-VOC-3).
+///
+/// Boosts: auto_corrections +3.0, dictionary +2.5, screen +1.5, title +1.0.
+/// Dictionary rows are best-effort via `list_dictionary_phrases` when available;
+/// missing API / empty table is a no-op (config vocabulary still uses `populate_context`).
+pub fn rebuild_context_trie(
+    store: &narad_core::store::HistoryStore,
+    screen_terms: &[String],
+    title_terms: &[String],
+) -> ContextBiasingTrie {
+    let mut trie = ContextBiasingTrie::new();
+
+    if let Ok(pairs) = store.list_active_auto_corrections() {
+        for (_mis, corrected, _count) in pairs {
+            let p = corrected.trim();
+            if !p.is_empty() {
+                trie.insert(p, AUTO_CORRECTIONS_BOOST);
+            }
+        }
+    }
+
+    for phrase in list_dictionary_phrases(store) {
+        let p = phrase.trim();
+        if !p.is_empty() {
+            trie.insert(p, CUSTOM_DICT_BOOST);
+        }
+    }
+
+    for term in screen_terms {
+        let p = term.trim();
+        if !p.is_empty() {
+            trie.insert(p, SCREEN_CONTEXT_BOOST);
+        }
+    }
+
+    for term in title_terms {
+        let p = term.trim();
+        if !p.is_empty() {
+            trie.insert(p, WINDOW_TITLE_BOOST);
+        }
+    }
+
+    trie
+}
+
+/// Best-effort dictionary phrases; empty when the table has no rows.
+fn list_dictionary_phrases(store: &narad_core::store::HistoryStore) -> Vec<String> {
+    store.list_dictionary_phrases().unwrap_or_default()
+}
+
+/// Interpolate neural log-prob with user n-gram prior (Pillar 3, FR-VOC-4).
+///
+/// `log P_final = log P_neural + λ log P_user_ngram`, λ = 0.20.
+pub fn rescore_with_user_ngram(
+    store: &narad_core::store::HistoryStore,
+    neural_log_p: f32,
+    prefix: &str,
+    next: &str,
+) -> Result<f32> {
+    let user = store
+        .ngram_log_prob(prefix, next)
+        .map_err(|e| anyhow!("ngram_log_prob: {e}"))?;
+    Ok(neural_log_p + USER_NGRAM_LAMBDA * user)
 }
 
 /// Acoustic prosodic event emitted by prosody tracking (FR-ASR-9, ADR-0001, ADR-0004).

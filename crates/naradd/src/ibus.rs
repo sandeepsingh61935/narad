@@ -5,9 +5,210 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tracing::info;
+
+/// Post-commit dwell window for passive diff-match observation (FR-VOC-3, ADR-0012).
+pub const DWELL_SECS: f32 = 5.0;
+
+/// Functional stopwords ignored by auto-learning (ADR-0012).
+pub const FUNCTIONAL_STOPWORDS: &[&str] = &[
+    "a", "about", "all", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for",
+    "from", "has", "have", "he", "her", "his", "in", "is", "it", "its", "not", "of", "on",
+    "or", "so", "that", "the", "their", "there", "they", "this", "to", "was", "we", "were",
+    "with", "you", "your",
+];
+
+/// Dwell observation lifecycle (Pillar 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DwellState {
+    Observing,
+    Corrected {
+        misrecognized: String,
+        corrected: String,
+    },
+    Accepted,
+    Invalidated,
+}
+
+/// Non-blocking post-`CommitText` observation window.
+#[derive(Debug, Clone)]
+pub struct DwellObservation {
+    pub id: u64,
+    pub clause_text: String,
+    pub committed_at: Instant,
+    pub cursor_anchor: u32,
+    pub backspace_count: usize,
+    pub typed_replacement: String,
+    pub state: DwellState,
+}
+
+impl DwellObservation {
+    /// Start observing a freshly committed clause.
+    pub fn begin(clause_text: impl Into<String>) -> Self {
+        Self {
+            id: 0,
+            clause_text: clause_text.into(),
+            committed_at: Instant::now(),
+            cursor_anchor: 0,
+            backspace_count: 0,
+            typed_replacement: String::new(),
+            state: DwellState::Observing,
+        }
+    }
+
+    pub fn with_id(mut self, id: u64) -> Self {
+        self.id = id;
+        self
+    }
+
+    pub fn with_cursor_anchor(mut self, cursor_anchor: u32) -> Self {
+        self.cursor_anchor = cursor_anchor;
+        self
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.committed_at.elapsed() >= Duration::from_secs_f32(DWELL_SECS)
+    }
+
+    pub fn record_backspace(&mut self) {
+        if matches!(self.state, DwellState::Observing) && !self.is_expired() {
+            self.backspace_count = self.backspace_count.saturating_add(1);
+        }
+    }
+
+    pub fn record_typed(&mut self, ch: char) {
+        if matches!(self.state, DwellState::Observing) && !self.is_expired() {
+            self.typed_replacement.push(ch);
+        }
+    }
+
+    /// Rebuild text after backspaces + typed replacement against `clause_text`.
+    pub fn reconstructed_text(&self) -> String {
+        let mut chars: Vec<char> = self.clause_text.chars().collect();
+        let drop_n = self.backspace_count.min(chars.len());
+        chars.truncate(chars.len() - drop_n);
+        let mut out: String = chars.into_iter().collect();
+        out.push_str(&self.typed_replacement);
+        out
+    }
+
+    pub fn mark_corrected(&mut self, misrecognized: impl Into<String>, corrected: impl Into<String>) {
+        self.state = DwellState::Corrected {
+            misrecognized: misrecognized.into(),
+            corrected: corrected.into(),
+        };
+    }
+
+    pub fn mark_accepted(&mut self) {
+        self.state = DwellState::Accepted;
+    }
+
+    pub fn mark_invalidated(&mut self) {
+        self.state = DwellState::Invalidated;
+    }
+
+    /// Active correction pair when the dwell produced a learned edit.
+    pub fn correction_pair(&self) -> Option<(&str, &str)> {
+        match &self.state {
+            DwellState::Corrected {
+                misrecognized,
+                corrected,
+            } => Some((misrecognized.as_str(), corrected.as_str())),
+            _ => None,
+        }
+    }
+}
+
+/// True if `word` is a functional stopword (case-insensitive).
+pub fn is_functional_stopword(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    FUNCTIONAL_STOPWORDS.iter().any(|w| *w == lower)
+}
+
+fn tokenize_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Myers / LCS word-level replacements: contiguous delete+insert pairs.
+pub fn myers_word_replacements(observed: &str, corrected: &str) -> Vec<(String, String)> {
+    let a = tokenize_words(observed);
+    let b = tokenize_words(corrected);
+    if a == b {
+        return Vec::new();
+    }
+
+    let n = a.len();
+    let m = b.len();
+    // LCS lengths DP (O(nm); utterance clauses are short).
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            if a[i] == b[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut i = 0;
+    let mut j = 0;
+    let mut pending_del: Vec<String> = Vec::new();
+    let mut pending_ins: Vec<String> = Vec::new();
+    let mut pairs = Vec::new();
+
+    let flush = |dels: &mut Vec<String>, ins: &mut Vec<String>, out: &mut Vec<(String, String)>| {
+        if dels.is_empty() && ins.is_empty() {
+            return;
+        }
+        let d = dels.join(" ");
+        let i = ins.join(" ");
+        if !d.is_empty() && !i.is_empty() {
+            out.push((d, i));
+        }
+        dels.clear();
+        ins.clear();
+    };
+
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            flush(&mut pending_del, &mut pending_ins, &mut pairs);
+            i += 1;
+            j += 1;
+        } else if j < m && (i == n || dp[i][j + 1] >= dp[i + 1][j]) {
+            pending_ins.push(b[j].clone());
+            j += 1;
+        } else if i < n {
+            pending_del.push(a[i].clone());
+            i += 1;
+        }
+    }
+    flush(&mut pending_del, &mut pending_ins, &mut pairs);
+    pairs
+}
+
+/// Myers replacements with stopword / length filter (FR-VOC-3).
+pub fn extract_filtered_corrections(observed: &str, corrected: &str) -> Vec<(String, String)> {
+    myers_word_replacements(observed, corrected)
+        .into_iter()
+        .filter(|(mis, cor)| {
+            if mis.len() < 2 || cor.len() < 2 || mis == cor {
+                return false;
+            }
+            // Reject when both sides are functional stopwords.
+            !(is_functional_stopword(mis) && is_functional_stopword(cor))
+        })
+        .collect()
+}
 
 /// Component name registered on the session D-Bus.
 pub const IBUS_COMPONENT_NAME: &str = "org.freedesktop.IBus.Narad";
@@ -267,7 +468,7 @@ pub fn write_ibus_component_manifest(target_dir: Option<&Path>) -> Result<PathBu
 }
 
 /// In-memory engine state representing the active client text field pre-edit buffer and history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IbusEngineState {
     pub preedit_text: String,
     pub cursor_pos: u32,
@@ -280,6 +481,9 @@ pub struct IbusEngineState {
     pub surrounding_text: String,
     pub surrounding_cursor_pos: u32,
     pub surrounding_anchor_pos: u32,
+    /// Active post-commit dwell observation (FR-VOC-3).
+    pub active_dwell: Option<DwellObservation>,
+    next_dwell_id: u64,
 }
 
 impl Default for IbusEngineState {
@@ -296,6 +500,8 @@ impl Default for IbusEngineState {
             surrounding_text: String::new(),
             surrounding_cursor_pos: 0,
             surrounding_anchor_pos: 0,
+            active_dwell: None,
+            next_dwell_id: 1,
         }
     }
 }
@@ -375,6 +581,7 @@ impl IbusEngineState {
     }
 
     /// Commits the specified text into the document, clearing active pre-edit text.
+    /// Starts a 5.0s dwell observation window (FR-VOC-3).
     pub fn commit_text(&mut self, text: &str) -> String {
         self.hide_preedit();
         if text.is_empty() {
@@ -391,7 +598,51 @@ impl IbusEngineState {
             self.surrounding_anchor_pos = self.surrounding_cursor_pos;
         }
 
+        let id = self.next_dwell_id;
+        self.next_dwell_id = self.next_dwell_id.wrapping_add(1);
+        self.active_dwell = Some(
+            DwellObservation::begin(final_text.clone())
+                .with_id(id)
+                .with_cursor_anchor(self.surrounding_cursor_pos),
+        );
+
         final_text
+    }
+
+    /// Feed a physical key into the active dwell window when pre-edit is idle.
+    pub fn observe_dwell_key(&mut self, keyval: u32) {
+        let Some(obs) = self.active_dwell.as_mut() else {
+            return;
+        };
+        if !matches!(obs.state, DwellState::Observing) || obs.is_expired() {
+            return;
+        }
+        if keyval == KEYVAL_BACKSPACE {
+            obs.record_backspace();
+        } else if is_printable_key(keyval) {
+            if let Some(ch) = char::from_u32(keyval) {
+                obs.record_typed(ch);
+            }
+        }
+    }
+
+    /// Finalize dwell edit into filtered correction pairs (empty if none).
+    pub fn finalize_dwell_corrections(&mut self) -> Vec<(String, String)> {
+        let Some(obs) = self.active_dwell.as_mut() else {
+            return Vec::new();
+        };
+        if !matches!(obs.state, DwellState::Observing) {
+            return Vec::new();
+        }
+        if obs.backspace_count == 0 || obs.typed_replacement.is_empty() {
+            return Vec::new();
+        }
+        let corrected = obs.reconstructed_text();
+        let pairs = extract_filtered_corrections(&obs.clause_text, &corrected);
+        if let Some((m, c)) = pairs.first() {
+            obs.mark_corrected(m.clone(), c.clone());
+        }
+        pairs
     }
 
     /// Returns true if the engine has active, visible pre-edit text.
@@ -433,6 +684,7 @@ impl IbusEngineState {
                         }
                     }
                 } else {
+                    self.observe_dwell_key(keyval);
                     PhysicalKeyAction::PassThrough
                 }
             }
@@ -463,6 +715,7 @@ impl IbusEngineState {
                         committed_text: committed,
                     }
                 } else {
+                    self.observe_dwell_key(keyval);
                     PhysicalKeyAction::PassThrough
                 }
             }

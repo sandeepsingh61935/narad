@@ -1,6 +1,6 @@
 //! Dictation session: idle → listening → processing → inserted|copied|cancelled|error|undone → idle.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -471,10 +471,19 @@ impl PipelineHandle {
             .unwrap_or(0)
     }
 
-    /// Default 350ms; clamps voice-profile override into 280–450ms when provided.
+    /// Default 350ms; prefers typed `VoiceProfile` tempo scaling, else JSON ms override.
     pub fn clausal_pause_threshold(&self) -> Duration {
-        let profile_ms = self.read_voice_profile_pause_ms();
-        Duration::from_millis(asr::resolve_clausal_pause_ms(profile_ms))
+        if let Some(path) = audio::voice_profile_path() {
+            if path.is_file() {
+                let profile = audio::load_voice_profile(&path);
+                // Prefer explicit ms keys when present; otherwise tempo-derived clamp.
+                if let Some(ms) = self.read_voice_profile_pause_ms() {
+                    return Duration::from_millis(asr::resolve_clausal_pause_ms(Some(ms)));
+                }
+                return audio::clausal_pause_threshold(&profile);
+            }
+        }
+        Duration::from_millis(asr::resolve_clausal_pause_ms(None))
     }
 
     fn read_voice_profile_pause_ms(&self) -> Option<u64> {
@@ -483,6 +492,7 @@ impl PipelineHandle {
         let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
         v.get("clausal_pause_ms")
             .and_then(|x| x.as_u64())
+            .or_else(|| v.get("clausal_pause_threshold_ms").and_then(|x| x.as_u64()))
             .or_else(|| v.get("pause_ms").and_then(|x| x.as_u64()))
     }
 
@@ -1824,6 +1834,7 @@ impl PipelineHandle {
     /// A copied history row is not an insertion. Missing paste-time app id, missing
     /// current focus, or a different app sends nothing and signals the HUD error outcome.
     /// Success signals `undone` and includes the deleted text.
+    /// Also invalidates any dwell-learned auto-correction and rebuilds the trie (FR-VOC-3).
     pub async fn undo_last(&self) -> Result<HudOutcome, String> {
         let text = match self.undo_target()? {
             UndoTarget::Delete(text) => text,
@@ -1848,6 +1859,31 @@ impl PipelineHandle {
                 .lock()
                 .map_err(|e| format!("state lock: {e}"))?;
             st.last_inserted = None;
+        }
+        // Pillar 1: invalidate dwell-learned pair + hot-swap trie.
+        let pairs = {
+            let mut eng = self
+                .inner
+                .ibus_engine
+                .lock()
+                .map_err(|e| format!("ibus lock: {e}"))?;
+            let pairs: Vec<(String, String)> = eng
+                .active_dwell
+                .as_ref()
+                .and_then(|d| d.correction_pair())
+                .map(|(m, c)| vec![(m.to_string(), c.to_string())])
+                .unwrap_or_default();
+            if let Some(obs) = eng.active_dwell.as_mut() {
+                obs.mark_invalidated();
+            }
+            pairs
+        };
+        if !pairs.is_empty() {
+            let _ = self.with_store(|store| {
+                undo_dwell_corrections(store, &pairs)?;
+                Ok(())
+            });
+            let _ = hot_swap_context_trie(self, &[], &[]);
         }
         let outcome = HudOutcome::Undone(text);
         self.signal_hud(outcome.clone()).await;
@@ -2573,6 +2609,85 @@ fn elapsed_since(now: Instant, then: Instant) -> Duration {
 fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> &[f32] {
     let start = clause_start_sample.min(samples_16k.len());
     &samples_16k[start..]
+}
+
+/// Persist Myers-filtered correction pairs into `auto_corrections` (Pillar 1).
+pub fn learn_dwell_corrections(
+    store: &mut HistoryStore,
+    pairs: &[(String, String)],
+) -> Result<usize, String> {
+    let mut n = 0;
+    for (mis, cor) in pairs {
+        store
+            .upsert_auto_correction(mis, cor)
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Soft-delete learned pairs on Ctrl+Z / UndoLast (Pillar 1).
+pub fn undo_dwell_corrections(
+    store: &mut HistoryStore,
+    pairs: &[(String, String)],
+) -> Result<(), String> {
+    for (mis, cor) in pairs {
+        store
+            .invalidate_auto_correction(mis, cor)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Accept utterance after dwell expiry: n-grams + voice profile (Pillars 3–4).
+pub fn accept_dwell_utterance(
+    store: &mut HistoryStore,
+    obs: &mut crate::ibus::DwellObservation,
+    profile_path: &Path,
+    acoustic: Option<(f32, f32, f32)>,
+) -> Result<(), String> {
+    let tokens: Vec<String> = obs
+        .clause_text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    if token_refs.len() >= 2 {
+        store
+            .increment_ngrams(&token_refs)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let prior = audio::load_voice_profile(profile_path);
+    let updated = match acoustic {
+        Some((f0, tempo, snr)) => audio::update_voice_profile_on_accept(&prior, f0, tempo, snr),
+        None => {
+            // Heuristic tempo from word count over a nominal 1s clause when no DSP stats.
+            let tempo = (tokens.len() as f32 * 1.35).clamp(1.0, 8.0);
+            audio::update_voice_profile_on_accept(&prior, prior.f0_mean, tempo, prior.snr_db)
+        }
+    };
+    audio::save_voice_profile(profile_path, &updated).map_err(|e| e.to_string())?;
+    obs.mark_accepted();
+    Ok(())
+}
+
+/// Hot-swap rebuilt trie into the two-tier engine when present (Pillar 2).
+pub fn hot_swap_context_trie(
+    handle: &PipelineHandle,
+    screen_terms: &[String],
+    title_terms: &[String],
+) -> Result<(), String> {
+    let trie = handle.with_store(|store| {
+        Ok(asr::rebuild_context_trie(store, screen_terms, title_terms))
+    })?;
+    let shared = Arc::new(trie);
+    handle.set_online_context_trie(Arc::clone(&shared));
+    Ok(())
 }
 
 /// Clears the file-transcription flag when the call returns, including on error.

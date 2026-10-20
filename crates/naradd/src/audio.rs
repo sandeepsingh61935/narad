@@ -4,6 +4,7 @@
 //! (ARCHITECTURE allows PipeWire). Mic process lives only while listening.
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,165 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+/// Adaptive speaker acoustic centroid (FR-AUD-8, ADR-0012).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoiceProfile {
+    pub f0_mean: f32,
+    pub f0_var: f32,
+    pub tempo_syl_s: f32,
+    pub snr_db: f32,
+}
+
+/// Default centroid used when no profile file exists.
+pub fn default_voice_profile() -> VoiceProfile {
+    VoiceProfile {
+        f0_mean: 160.0,
+        f0_var: 30.0,
+        tempo_syl_s: 3.5,
+        snr_db: 20.0,
+    }
+}
+
+/// Clausal pause from tempo: clamp 280..=450ms (ADR-0012).
+///
+/// `T = clamp(450 - (tempo - 2) * (450-280)/3, 280, 450)`.
+pub fn clausal_pause_threshold(profile: &VoiceProfile) -> Duration {
+    let ms = 450.0 - (profile.tempo_syl_s - 2.0) * ((450.0 - 280.0) / 3.0);
+    let ms = ms.clamp(280.0, 450.0).round() as u64;
+    Duration::from_millis(ms)
+}
+
+/// Load profile JSON; corrupt/missing → defaults.
+pub fn load_voice_profile(path: &Path) -> VoiceProfile {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default_voice_profile();
+    };
+    match serde_json::from_str::<VoiceProfileJson>(&raw) {
+        Ok(j) => j.into_profile(),
+        Err(_) => {
+            warn!(path = %path.display(), "corrupt voice_profile.json; using defaults");
+            default_voice_profile()
+        }
+    }
+}
+
+/// Persist voice profile JSON (creates parent dirs when needed).
+pub fn save_voice_profile(path: &Path, profile: &VoiceProfile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    let pause_ms = clausal_pause_threshold(profile).as_millis() as u64;
+    let json = VoiceProfileJson {
+        f0_mean: profile.f0_mean,
+        f0_var: profile.f0_var,
+        tempo_syl_s: profile.tempo_syl_s,
+        snr_db: profile.snr_db,
+        mean_f0_hz: Some(profile.f0_mean),
+        std_f0_hz: Some(profile.f0_var.sqrt()),
+        tempo_syllables_per_sec: Some(profile.tempo_syl_s),
+        ambient_snr_db: Some(profile.snr_db),
+        clausal_pause_threshold_ms: Some(pause_ms),
+        clausal_pause_ms: Some(pause_ms),
+    };
+    let raw = serde_json::to_string_pretty(&json).context("serialize voice profile")?;
+    std::fs::write(path, raw).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// EMA-style update after an accepted utterance.
+pub fn update_voice_profile_on_accept(
+    prior: &VoiceProfile,
+    f0_hz: f32,
+    tempo_syl_s: f32,
+    snr_db: f32,
+) -> VoiceProfile {
+    const ALPHA: f32 = 0.15;
+    let f0_mean = if f0_hz > 0.0 {
+        prior.f0_mean * (1.0 - ALPHA) + f0_hz * ALPHA
+    } else {
+        prior.f0_mean
+    };
+    let delta = f0_hz - f0_mean;
+    let f0_var = if f0_hz > 0.0 {
+        prior.f0_var * (1.0 - ALPHA) + (delta * delta) * ALPHA
+    } else {
+        prior.f0_var
+    };
+    let tempo = tempo_syl_s.clamp(1.0, 8.0);
+    let tempo_syl_s = prior.tempo_syl_s * (1.0 - ALPHA) + tempo * ALPHA;
+    let snr = snr_db.clamp(-100.0, 100.0);
+    let snr_db = prior.snr_db * (1.0 - ALPHA) + snr * ALPHA;
+    VoiceProfile {
+        f0_mean,
+        f0_var,
+        tempo_syl_s,
+        snr_db,
+    }
+}
+
+/// Resolve `~/.local/share/narad/voice_profile.json` via XDG helpers.
+pub fn voice_profile_path() -> Option<std::path::PathBuf> {
+    crate::paths::resolve_data_dir().map(|d| d.join("voice_profile.json"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VoiceProfileJson {
+    #[serde(default)]
+    f0_mean: f32,
+    #[serde(default)]
+    f0_var: f32,
+    #[serde(default)]
+    tempo_syl_s: f32,
+    #[serde(default)]
+    snr_db: f32,
+    #[serde(default)]
+    mean_f0_hz: Option<f32>,
+    #[serde(default)]
+    std_f0_hz: Option<f32>,
+    #[serde(default)]
+    tempo_syllables_per_sec: Option<f32>,
+    #[serde(default)]
+    ambient_snr_db: Option<f32>,
+    #[serde(default)]
+    clausal_pause_threshold_ms: Option<u64>,
+    #[serde(default)]
+    clausal_pause_ms: Option<u64>,
+}
+
+impl VoiceProfileJson {
+    fn into_profile(self) -> VoiceProfile {
+        let f0_mean = if self.f0_mean > 0.0 {
+            self.f0_mean
+        } else {
+            self.mean_f0_hz.unwrap_or(160.0)
+        };
+        let f0_var = if self.f0_var > 0.0 {
+            self.f0_var
+        } else {
+            self.std_f0_hz.map(|s| s * s).unwrap_or(900.0)
+        };
+        let tempo_syl_s = if self.tempo_syl_s > 0.0 {
+            self.tempo_syl_s
+        } else {
+            self.tempo_syllables_per_sec.unwrap_or(3.5)
+        };
+        let snr_db = if self.snr_db != 0.0 {
+            self.snr_db
+        } else {
+            self.ambient_snr_db.unwrap_or(20.0)
+        };
+        VoiceProfile {
+            f0_mean,
+            f0_var,
+            tempo_syl_s,
+            snr_db,
+        }
+    }
+}
 
 pub const TARGET_SAMPLE_RATE: i32 = 16_000;
 

@@ -87,8 +87,6 @@ export default class NaradExtension extends Extension {
         this._focusHandler = 0;
         this._focusMissWarned = false;
         this._waveTimer = 0;
-        this._elapsedTimer = 0;
-        this._elapsedSec = 0;
         this._outcomeTimer = 0;
         this._levelDriven = false;
         this._menu = null;
@@ -751,16 +749,6 @@ export default class NaradExtension extends Extension {
             this._root.visible = !!visible;
     }
 
-    _isDescendant(actor, ancestor) {
-        if (!actor || !ancestor)
-            return false;
-        if (actor === ancestor)
-            return true;
-        if (typeof ancestor.contains === 'function')
-            return ancestor.contains(actor);
-        return false;
-    }
-
     get originalInputSource() {
         return this._originalInputSource;
     }
@@ -890,10 +878,6 @@ export default class NaradExtension extends Extension {
         this._applyState('inserted');
     }
 
-    _onStopClick() {
-        this._stop();
-    }
-
     _cancel() {
         console.log('[narad] Cancel / Discard');
         if (this._daemonConnected && this._proxy) {
@@ -920,10 +904,6 @@ export default class NaradExtension extends Extension {
             }
         }
         this._applyState('cancelled');
-    }
-
-    _onDiscardClick() {
-        this._cancel();
     }
 
     _onEscCancel() {
@@ -1006,6 +986,9 @@ export default class NaradExtension extends Extension {
         this._wave.visible = false;
         this._pillIcon.visible = false;
         this._pillIcon.style_class = 'spinner narad-hud-spinner';
+        // Restore primary visibility so outcome/paused labels show after listening
+        // hid them. Listening/processing re-hide; secondary/seps stay off until needed.
+        this._pillPrimary.visible = true;
         this._pillSep1.visible = false;
         this._pillSecondary.visible = false;
         this._pillSep2.visible = false;
@@ -1051,7 +1034,6 @@ export default class NaradExtension extends Extension {
             this._pill.visible = true;
             this._pill.add_style_class_name('narad-hud-pill-processing');
             this._pillDot.visible = true;
-            this._pillPrimary.text = 'Transcribing…';
             this._pillPrimary.visible = false;
             if (this._animationsEnabled()) {
                 this._wave.visible = true;
@@ -1225,7 +1207,7 @@ export default class NaradExtension extends Extension {
         });
         this._wave.spacing = WAVE_BAR_GAP;
         this._waveBars = [];
-        for (let i = 0; i < 16; i++) {
+        for (let i = 0; i < NUM_WAVE_BARS; i++) {
             const bar = new St.Widget({
                 style_class: 'bars-bar narad-hud-wave-bar',
                 width: WAVE_BAR_WIDTH,
@@ -1312,18 +1294,6 @@ export default class NaradExtension extends Extension {
         });
     }
 
-    _startElapsed() {
-        this._elapsedTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
-            if (this._state !== 'listening')
-                return GLib.SOURCE_REMOVE;
-            this._elapsedSec += 1;
-            const m = Math.floor(this._elapsedSec / 60);
-            const s = this._elapsedSec % 60;
-            this._pillSecondary.text = `${m}:${String(s).padStart(2, '0')}`;
-            return GLib.SOURCE_CONTINUE;
-        });
-    }
-
     _scheduleIdle(ms) {
         this._outcomeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._outcomeTimer = 0;
@@ -1337,10 +1307,6 @@ export default class NaradExtension extends Extension {
         if (this._waveTimer) {
             GLib.source_remove(this._waveTimer);
             this._waveTimer = 0;
-        }
-        if (this._elapsedTimer) {
-            GLib.source_remove(this._elapsedTimer);
-            this._elapsedTimer = 0;
         }
         if (this._outcomeTimer) {
             GLib.source_remove(this._outcomeTimer);

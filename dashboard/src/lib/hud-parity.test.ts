@@ -96,8 +96,8 @@ test("HUD instantiates exactly 16 vocal frequency response wave bars (FR-DOT-2, 
   // Loop bounds or constant for 16 bars
   assert.match(
     extensionSource,
-    /(?:for\s*\(\s*let\s+i\s*=\s*0;\s*i\s*<\s*16;\s*i\+\+\)|(?:const|let|var)\s+NUM_BARS\s*=\s*16)/,
-    "missing 16-bar generation loop or constant",
+    /(?:for\s*\(\s*let\s+i\s*=\s*0;\s*i\s*<\s*(?:16|NUM_WAVE_BARS);\s*i\+\+\)|(?:const|let|var)\s+NUM_(?:WAVE_)?BARS\s*=\s*16)/,
+    "missing 16-bar generation loop or NUM_WAVE_BARS constant",
   );
   // Widget class for wave bars
   assert.match(
@@ -219,7 +219,12 @@ test("stylesheet adheres to Libadwaita dark visual system and Adwaita Blue accen
 
   // Libadwaita dark surface background tokens
   assert.match(stylesheetSource, /#252423|#2d2c2b|#1e1d1c/, "missing Libadwaita dark surface background");
-  assert.match(stylesheetSource, /#4c4a48/, "missing Libadwaita border token #4c4a48");
+  // Live border rule (not comment-only #4c4a48)
+  assert.match(
+    stylesheetSource,
+    /border(?:-color)?:\s*[^;]*rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*0\.08\s*\)/,
+    "missing live Libadwaita border token rgba(255, 255, 255, 0.08)",
+  );
 
   // Geometry: 36px height capsule and 28px anchor
   assert.match(stylesheetSource, /height:\s*36px/, "capsule must specify 36px height");
@@ -232,6 +237,17 @@ test("HUD manages transitions for idle, listening, processing, and transient out
   const applyStateEnd = extensionSource.indexOf("    _scheduleIdle(", applyStateStart);
   assert.ok(applyStateEnd > applyStateStart, "_applyState must precede _scheduleIdle");
   const applyStateBlock = extensionSource.slice(applyStateStart, applyStateEnd);
+
+  // Base reset must restore primary visibility so outcome/paused labels show
+  // after listening/processing hid them (review finding).
+  const listenCaseIdx = applyStateBlock.indexOf("case 'listening':");
+  assert.ok(listenCaseIdx > 0, "listening case missing in _applyState");
+  const baseReset = applyStateBlock.slice(0, listenCaseIdx);
+  assert.match(
+    baseReset,
+    /this\._pillPrimary\.visible\s*=\s*true/,
+    "_applyState base reset must restore _pillPrimary.visible = true",
+  );
 
   // All required states handled in switch
   const expectedStates = [

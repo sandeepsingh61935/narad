@@ -915,6 +915,8 @@ mod tests {
     #[test]
     fn streaming_stop_skips_250ms_drain_sleep() {
         // Streaming path (FR-ASR-7 / stop latency): never floor on 250ms PipeWire drain.
+        // Assert the decision helper only — under `cargo test`, CARGO_TARGET_TMPDIR forces
+        // fast_drain so CaptureHandle::stop wall-clock cannot prove the streaming branch.
         assert_eq!(
             stop_drain_sleep(true, false),
             None,
@@ -935,20 +937,6 @@ mod tests {
             stop_drain_sleep(false, false),
             Some(Duration::from_millis(250)),
             "legacy non-streaming without fast_drain retains 250ms flush"
-        );
-    }
-
-    #[test]
-    fn streaming_capture_stub_stop_returns_under_100ms() {
-        let handle = CaptureHandle::stub_for_test(vec![0.1f32; 3200]);
-        let t0 = Instant::now();
-        let (samples, rate) = handle.stop().expect("stub stop");
-        let elapsed = t0.elapsed();
-        assert_eq!(rate, TARGET_SAMPLE_RATE);
-        assert_eq!(samples.len(), 3200);
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "streaming stop must not include 250ms drain sleep, got {elapsed:?}"
         );
     }
 

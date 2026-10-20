@@ -509,19 +509,39 @@ impl PipelineHandle {
 
     /// Tier-2 PCM clause commit: never uses Tier-1 hypothesis as final text (FR-ASR-7).
     /// Advances `clause_start_sample` to `next_cursor` after a successful commit.
+    ///
+    /// Pump callers must pass `require_listening = true` so an in-flight commit aborts once
+    /// `begin_stop` has moved the session to PROCESSING (avoids duplicate clause text).
     pub async fn commit_clause_audio(
         &self,
         clause_samples: &[f32],
         next_cursor: usize,
         _tier1_hypothesis: &str,
     ) -> Option<String> {
+        self.commit_clause_audio_gated(clause_samples, next_cursor, true)
+            .await
+    }
+
+    async fn commit_clause_audio_gated(
+        &self,
+        clause_samples: &[f32],
+        next_cursor: usize,
+        require_listening: bool,
+    ) -> Option<String> {
         if clause_samples.is_empty() {
+            return None;
+        }
+        if require_listening && !self.is_listening() {
             return None;
         }
         let text = self
             .transcribe_clause_pcm(clause_samples.to_vec())
             .await
             .ok()?;
+        // Re-check after await: stop may have flipped LISTENING → PROCESSING mid-decode.
+        if require_listening && !self.is_listening() {
+            return None;
+        }
         let committed = self.commit_clause(&text).await?;
         if let Ok(mut st) = self.inner.state.lock() {
             st.clause_start_sample = next_cursor;
@@ -535,7 +555,7 @@ impl PipelineHandle {
     /// Pump-facing clausal path (FR-ASR-7): gate on silence ≥ pause threshold, then Tier-2 PCM commit.
     ///
     /// Returns `Some(text)` only on success — caller may reset stream/hypothesis.
-    /// Returns `None` when threshold not met, Tier-2 missing/failed, or empty inputs (leave pre-edit alone).
+    /// Returns `None` when threshold not met, Tier-2 missing/failed, empty inputs, or no longer LISTENING.
     pub async fn try_pump_clausal_tier2_commit(
         &self,
         silence_dur: Duration,
@@ -543,6 +563,9 @@ impl PipelineHandle {
         next_cursor: usize,
         tier1_hypothesis: &str,
     ) -> Option<String> {
+        if !self.is_listening() {
+            return None;
+        }
         if silence_dur < self.clausal_pause_threshold() {
             return None;
         }
@@ -550,6 +573,9 @@ impl PipelineHandle {
             return None;
         }
         if !self.has_tier2_path() {
+            return None;
+        }
+        if !self.is_listening() {
             return None;
         }
         self.commit_clause_audio(clause_pcm, next_cursor, tier1_hypothesis)
@@ -1344,7 +1370,7 @@ impl PipelineHandle {
             }
         }
 
-        let (capture, started, mode, cancel_flag, selection_context, clause_start) = {
+        let (capture, started, mode, cancel_flag, selection_context) = {
             let mut st = self
                 .inner
                 .state
@@ -1357,7 +1383,6 @@ impl PipelineHandle {
             let capture = st.capture.take();
             let started = st.listen_started.take();
             let selection_context = st.selection_context.take();
-            let clause_start = st.clause_start_sample;
             st.awaiting_hold_release = false;
             st.dbus_state = SessionState::PROCESSING.to_string();
             (
@@ -1366,7 +1391,6 @@ impl PipelineHandle {
                 st.utterance_mode.clone(),
                 st.cancel.clone(),
                 selection_context,
-                clause_start,
             )
         };
 
@@ -1416,10 +1440,22 @@ impl PipelineHandle {
             .then(|| samples_16k.clone());
 
         if use_tier2_stop {
+            // Re-read after capture stop: an in-flight pump commit may have advanced the cursor.
+            let clause_start = self.clause_start_sample();
             let tail = select_stop_tail_samples(&samples_16k, clause_start);
             if !tail.is_empty() {
                 let next = samples_16k.len();
-                let _ = self.commit_clause_audio(tail, next, "").await;
+                if self
+                    .commit_clause_audio_gated(tail, next, false)
+                    .await
+                    .is_none()
+                {
+                    warn!(
+                        clause_start,
+                        tail_n = tail.len(),
+                        "tier2 stop tail commit produced no text"
+                    );
+                }
             }
             if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
                 ibus.hide_preedit();
@@ -1436,8 +1472,10 @@ impl PipelineHandle {
         };
 
         if !clausal_commits.is_empty() {
-            if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-                ibus.hide_preedit();
+            if !use_tier2_stop {
+                if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+                    ibus.hide_preedit();
+                }
             }
             let aggregated_text = clausal_commits.join(" ");
             let kind = if selection_context.is_some() {
@@ -4213,6 +4251,79 @@ mod tests {
         assert!(select_stop_tail_samples(&pcm, pcm.len()).is_empty());
         assert_eq!(select_stop_tail_samples(&pcm, 0).len(), pcm.len());
         assert_eq!(select_stop_tail_samples(&pcm, 99_999).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn pump_clausal_commit_aborts_when_session_not_listening() {
+        let (_dir, pipe) = test_pipe();
+        pipe.set_tier2_override(Arc::new(|samples: &[f32]| {
+            Ok(format!("should not commit {}", samples.len()))
+        }));
+        {
+            let mut st = pipe.inner.state.lock().expect("state");
+            // Simulate begin_stop having flipped LISTENING → PROCESSING.
+            st.dbus_state = SessionState::PROCESSING.to_string();
+            st.clause_start_sample = 100;
+            st.clausal_commits.clear();
+        }
+        let pcm = vec![0.2f32; 1600];
+        assert!(
+            pipe.try_pump_clausal_tier2_commit(
+                Duration::from_millis(350),
+                &pcm,
+                100 + pcm.len(),
+                "late pump hyp",
+            )
+            .await
+            .is_none(),
+            "pump must not commit once stop moved session off LISTENING"
+        );
+        assert_eq!(pipe.clause_start_sample(), 100);
+        assert!(pipe.clausal_commits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_stop_rereads_clause_cursor_after_inflight_pump_advance() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        let seen_lens = Arc::new(Mutex::new(Vec::new()));
+        let seen_lens_c = Arc::clone(&seen_lens);
+
+        pipe.set_tier2_override(Arc::new(move |samples: &[f32]| {
+            seen_lens_c.lock().expect("seen").push(samples.len());
+            Ok(format!("stop-tail {}", samples.len()))
+        }));
+
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            let pcm = vec![0.2f32; 16_000];
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.listen_started = Some(Instant::now());
+                st.clausal_commits.push("Prior clause.".into());
+                // Stale snapshot at stop entry would be 0; pump already advanced to mid-buffer.
+                st.clause_start_sample = 8_000;
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm.clone()));
+            }
+
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(pipe.snapshot_props().expect("props").0, SessionState::INSERTED);
+
+            let lens = seen_lens.lock().expect("seen").clone();
+            assert_eq!(
+                lens,
+                vec![8_000],
+                "must re-read clause_start_sample (8000), not stale 0 → full 16000: {lens:?}"
+            );
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert!(entry.final_text.contains("Prior clause."));
+            assert!(entry.final_text.contains("stop-tail 8000"));
+        })
+        .await;
     }
 
     #[tokio::test]

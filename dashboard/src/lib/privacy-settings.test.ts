@@ -98,6 +98,7 @@ test("privacy page includes switches, delete_all_history, and honest copy", () =
   assert.match(pageSource, /role="switch"/);
   // Uses contract validation
   assert.match(pageSource, /validatePrivacyDraft/);
+  assert.match(pageSource, /validateProjectDirs/);
   // Invokes delete_all_history
   assert.match(pageSource, /delete_all_history/);
   // Preserves required contract keys for prepare-config.test.ts
@@ -108,6 +109,15 @@ test("privacy page includes switches, delete_all_history, and honest copy", () =
   assert.match(pageSource, /text_retention_days/);
   assert.match(pageSource, /audio_retention_days/);
   assert.match(pageSource, /SAVED_NOTICE/);
+  // Context harvest UI (exact grill labels)
+  assert.match(pageSource, /Harvest on-screen context/);
+  assert.match(
+    pageSource,
+    /Uses accessibility text and project folders to improve recognition\. Nothing leaves this machine\./,
+  );
+  assert.match(pageSource, /Project folders/);
+  assert.match(pageSource, /harvest_enabled/);
+  assert.match(pageSource, /project_dirs/);
   // Drops forbidden jargon and costume copy
   assert.equal(pageSource.includes("telemetry"), false);
   assert.equal(pageSource.includes("acoustic"), false);

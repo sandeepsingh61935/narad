@@ -6,6 +6,7 @@
     formatRetentionDays,
     isDeleteAllConfirmed,
     validatePrivacyDraft,
+    validateProjectDirs,
   } from "$lib/privacy-settings";
   import { SAVED_NOTICE, saveDashboardConfig } from "$lib/settings-form";
 
@@ -59,6 +60,12 @@
       notice = null;
       return;
     }
+    const dirs = validateProjectDirs(config.context.project_dirs);
+    if (!dirs.ok) {
+      error = dirs.error;
+      notice = null;
+      return;
+    }
     const toSave: DashboardConfig = {
       ...config,
       history: {
@@ -66,12 +73,29 @@
         text_retention_days: validated.textRetentionDays,
         audio_retention_days: validated.audioRetentionDays,
       },
+      context: {
+        harvest_enabled: config.context.harvest_enabled,
+        project_dirs: dirs.project_dirs,
+      },
     };
     error = null;
     saveChain = saveChain.then(
       () => persist(toSave),
       () => persist(toSave),
     );
+  }
+
+  function addProjectDir() {
+    if (!loaded) return;
+    config.context.project_dirs = [...config.context.project_dirs, ""];
+  }
+
+  function removeProjectDir(index: number) {
+    if (!loaded) return;
+    config.context.project_dirs = config.context.project_dirs.filter(
+      (_, i) => i !== index,
+    );
+    commit();
   }
 
   async function persist(toSave: DashboardConfig) {
@@ -239,6 +263,87 @@
               class="w-5 h-5 rounded-full bg-surface-bright shadow-sm transform transition-transform {paused ? 'translate-x-5' : 'translate-x-0'}"
             ></span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="flex flex-col gap-2">
+      <h2 class="font-label-code text-label-code text-on-surface-variant uppercase tracking-wider px-2">
+        Context
+      </h2>
+      <div class="bg-surface-container-low rounded-xl overflow-hidden shadow-sm flex flex-col border border-outline-variant/30">
+        <div class="p-4 flex items-center justify-between gap-4">
+          <div class="flex flex-col min-w-0">
+            <span class="font-body-default text-body-default font-medium text-on-surface">
+              Harvest on-screen context
+            </span>
+            <span class="font-body-muted text-body-muted text-on-surface-variant">
+              Uses accessibility text and project folders to improve recognition. Nothing leaves this machine.
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={config.context.harvest_enabled}
+            aria-label="Harvest on-screen context"
+            disabled={!loaded}
+            onclick={() => {
+              config.context.harvest_enabled = !config.context.harvest_enabled;
+              commit();
+            }}
+            class="w-11 h-6 rounded-full transition-colors relative flex items-center p-0.5 shrink-0 cursor-pointer border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-surface-container disabled:opacity-50 disabled:cursor-not-allowed {config.context.harvest_enabled ? 'bg-primary' : 'bg-surface-container-highest'}"
+          >
+            <span
+              class="w-5 h-5 rounded-full bg-surface-bright shadow-sm transform transition-transform {config.context.harvest_enabled ? 'translate-x-5' : 'translate-x-0'}"
+            ></span>
+          </button>
+        </div>
+        <div class="h-px bg-surface-container-high w-full"></div>
+        <div class="p-4 flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-4">
+            <div class="flex flex-col min-w-0">
+              <span class="font-body-default text-body-default font-medium text-on-surface">
+                Project folders
+              </span>
+              <span class="font-body-muted text-body-muted text-on-surface-variant">
+                Absolute paths only. Used when harvest is on.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={!loaded}
+              class="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-bright text-on-surface font-body-muted text-body-muted transition-colors flex items-center gap-1.5 shrink-0 border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-surface-container disabled:opacity-50 disabled:cursor-not-allowed"
+              onclick={addProjectDir}
+            >
+              Add
+            </button>
+          </div>
+          {#each config.context.project_dirs as _, index (index)}
+            <div class="flex items-center gap-3">
+              <input
+                class="flex-1 min-h-[36px] bg-surface-container-high text-on-surface font-body-default text-body-default px-3 py-1.5 rounded-lg border border-outline-variant/30 placeholder:text-on-surface-variant/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-surface-container disabled:opacity-50 disabled:cursor-not-allowed"
+                type="text"
+                aria-label={`Project folder ${index + 1}`}
+                placeholder="/home/you/project"
+                bind:value={config.context.project_dirs[index]}
+                disabled={!loaded}
+                onblur={commit}
+              />
+              <button
+                type="button"
+                aria-label={`Remove project folder ${index + 1}`}
+                disabled={!loaded}
+                class="min-h-[36px] px-3 py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-bright text-on-surface font-body-muted text-body-muted border border-outline-variant/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-surface-container"
+                onclick={() => removeProjectDir(index)}
+              >
+                Remove
+              </button>
+            </div>
+          {:else}
+            <p class="font-body-muted text-body-muted text-on-surface-variant">
+              No project folders yet.
+            </p>
+          {/each}
         </div>
       </div>
     </div>

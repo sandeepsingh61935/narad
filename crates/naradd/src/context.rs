@@ -1,18 +1,252 @@
-//! Pure harvest filters and IDE project-symbol scan (FR-CTX-3/4).
+//! Screen / IDE / surrounding harvest for ASR bias (FR-CTX-3/4).
 //!
-//! No AT-SPI here — focused-window crawl lands in a later task.
+//! AT-SPI focused-window crawl soft-fails when `org.a11y.Bus` is missing.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use atspi::connection::set_session_accessibility;
+use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
+use atspi::proxy::proxy_ext::ProxyExt;
+use atspi::{AccessibilityConnection, State};
+use tracing::debug;
+
+use crate::config::ContextConfig;
 
 /// Minimum identifier length kept by harvest filters and the symbol scanner.
 pub const HARVEST_MIN_LEN: usize = 3;
 /// Cap on unique tokens returned by [`filter_harvest_tokens`].
 pub const HARVEST_MAX_TOKENS: usize = 64;
 
+/// Wall-clock budget for [`harvest_on_dictate`] (FR-CTX-4 / ADR-0011).
+pub const HARVEST_TIMEOUT_MS: u64 = 100;
+
 const SCAN_MAX_DEPTH: usize = 4;
 const SCAN_MAX_FILES: usize = 200;
+
+const AX_MAX_NODES: usize = 48;
+const AX_MAX_DEPTH: usize = 5;
+const AX_TEXT_MAX_CHARS: i32 = 512;
+
+/// Result of a context harvest pass (AT-SPI + surrounding + IDE).
+#[derive(Debug, Clone, Default)]
+pub struct HarvestSnapshot {
+    pub window_name: String,
+    pub ax_tokens: Vec<String>,
+    pub surrounding_tokens: Vec<String>,
+    pub ide_tokens: Vec<String>,
+    /// Soft-fail reason (missing a11y bus, timeout, crawl error). Never panics.
+    pub error: Option<String>,
+}
+
+/// Collect AT-SPI labels/text from the focused (Active) window.
+///
+/// Never panics. On missing `org.a11y.Bus` (or any crawl failure) returns a
+/// snapshot with `error=Some(...)` and empty `ax_tokens`.
+pub async fn harvest_atspi_focused() -> HarvestSnapshot {
+    match crawl_focused_window().await {
+        Ok((window_name, raw)) => HarvestSnapshot {
+            window_name,
+            ax_tokens: raw,
+            ..Default::default()
+        },
+        Err(e) => {
+            debug!(error = %e, "AT-SPI harvest soft-fail");
+            HarvestSnapshot {
+                error: Some(e),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// Orchestrate AT-SPI + surrounding + project-symbol harvest for dictate start.
+///
+/// 1. `!cfg.harvest_enabled` → empty snapshot, no bus calls.
+/// 2. Else join the three sources under a [`HARVEST_TIMEOUT_MS`] budget.
+/// 3. [`filter_harvest_tokens`] each source into [`HarvestSnapshot`] fields.
+pub async fn harvest_on_dictate(
+    cfg: &ContextConfig,
+    dictionary: &HashSet<String>,
+    surrounding_text: &str,
+) -> HarvestSnapshot {
+    if !cfg.harvest_enabled {
+        return HarvestSnapshot::default();
+    }
+
+    let dirs: Vec<PathBuf> = cfg.project_dirs.iter().map(PathBuf::from).collect();
+    let surrounding = surrounding_text.to_owned();
+
+    let timed = tokio::time::timeout(Duration::from_millis(HARVEST_TIMEOUT_MS), async {
+        let dirs_bg = dirs.clone();
+        let (ax_snap, surrounding_raw, ide_raw) = tokio::join!(
+            harvest_atspi_focused(),
+            async { tokens_from_surrounding(&surrounding) },
+            async {
+                match tokio::task::spawn_blocking(move || scan_project_symbols(&dirs_bg)).await {
+                    Ok(v) => v,
+                    Err(_) => Vec::new(),
+                }
+            }
+        );
+        (ax_snap, surrounding_raw, ide_raw)
+    })
+    .await;
+
+    match timed {
+        Ok((ax_snap, surrounding_raw, ide_raw)) => HarvestSnapshot {
+            window_name: ax_snap.window_name,
+            ax_tokens: filter_harvest_tokens(ax_snap.ax_tokens, dictionary),
+            surrounding_tokens: filter_harvest_tokens(surrounding_raw, dictionary),
+            ide_tokens: filter_harvest_tokens(ide_raw, dictionary),
+            error: ax_snap.error,
+        },
+        Err(_) => {
+            // Best-effort partial: surrounding is sync-cheap; drop AT-SPI / IDE.
+            HarvestSnapshot {
+                surrounding_tokens: filter_harvest_tokens(
+                    tokens_from_surrounding(surrounding_text),
+                    dictionary,
+                ),
+                error: Some(format!(
+                    "harvest timed out after {HARVEST_TIMEOUT_MS}ms"
+                )),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+async fn crawl_focused_window() -> Result<(String, Vec<String>), String> {
+    // Best-effort enable; ignore failure (bus may already be up, or absent).
+    let _ = set_session_accessibility(true).await;
+
+    let atspi = AccessibilityConnection::new()
+        .await
+        .map_err(|e| format!("org.a11y.Bus unavailable: {e}"))?;
+    let conn = atspi.connection();
+
+    let root = atspi
+        .root_accessible_on_registry()
+        .await
+        .map_err(|e| format!("a11y registry root: {e}"))?;
+
+    let apps = root
+        .get_children()
+        .await
+        .map_err(|e| format!("a11y app list: {e}"))?;
+
+    let mut active_frame: Option<AccessibleProxy<'_>> = None;
+    let mut window_name = String::new();
+
+    for app_ref in apps {
+        if app_ref.is_null() {
+            continue;
+        }
+        let app = match app_ref.into_accessible_proxy(conn).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let frames = match app.get_children().await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for frame_ref in frames {
+            if frame_ref.is_null() {
+                continue;
+            }
+            let frame = match frame_ref.into_accessible_proxy(conn).await {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let state = match frame.get_state().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if state.contains(State::Active) {
+                window_name = frame.name().await.unwrap_or_default();
+                active_frame = Some(frame);
+                break;
+            }
+        }
+        if active_frame.is_some() {
+            break;
+        }
+    }
+
+    let Some(frame) = active_frame else {
+        return Ok((window_name, Vec::new()));
+    };
+
+    let raw = crawl_ax_names(&frame).await;
+    Ok((window_name, raw))
+}
+
+/// BFS the focused frame for accessible names + Text interface content.
+async fn crawl_ax_names(root: &AccessibleProxy<'_>) -> Vec<String> {
+    let conn = root.inner().connection().clone();
+    let mut out = Vec::new();
+    let mut queue: VecDeque<(AccessibleProxy<'_>, usize)> = VecDeque::new();
+
+    collect_node_strings(root, &mut out).await;
+    enqueue_children(root, 0, &conn, &mut queue).await;
+
+    let mut visited = 1usize;
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= AX_MAX_NODES {
+            break;
+        }
+        visited += 1;
+        collect_node_strings(&node, &mut out).await;
+        if depth < AX_MAX_DEPTH {
+            enqueue_children(&node, depth, &conn, &mut queue).await;
+        }
+    }
+    out
+}
+
+async fn collect_node_strings(node: &AccessibleProxy<'_>, out: &mut Vec<String>) {
+    if let Ok(name) = node.name().await {
+        out.extend(extract_identifiers(&name));
+    }
+    if let Ok(proxies) = node.proxies().await {
+        if let Ok(text) = proxies.text().await {
+            if let Ok(count) = text.character_count().await {
+                let end = count.min(AX_TEXT_MAX_CHARS);
+                if end > 0 {
+                    if let Ok(t) = text.get_text(0, end).await {
+                        out.extend(extract_identifiers(&t));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn enqueue_children<'a>(
+    node: &AccessibleProxy<'_>,
+    depth: usize,
+    conn: &'a zbus::Connection,
+    queue: &mut VecDeque<(AccessibleProxy<'a>, usize)>,
+) {
+    let children = match node.get_children().await {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    for child_ref in children {
+        if queue.len() >= AX_MAX_NODES {
+            break;
+        }
+        if child_ref.is_null() {
+            continue;
+        }
+        if let Ok(child) = child_ref.into_accessible_proxy(conn).await {
+            queue.push_back((child, depth + 1));
+        }
+    }
+}
 
 const SCAN_EXTENSIONS: &[&str] = &["rs", "ts", "tsx", "js", "py", "go", "md"];
 
@@ -343,5 +577,55 @@ mod tests {
             !symbols.iter().any(|s| s == "sym_depth5"),
             "depth-5 file must be skipped at max_depth={SCAN_MAX_DEPTH}"
         );
+    }
+
+    #[test]
+    fn harvest_filters_injected_ax_names() {
+        let dict = HashSet::from([("file".into())]);
+        let raw = vec!["File".into(), "parakeetTdt".into(), "ok".into()];
+        let tokens = filter_harvest_tokens(raw, &dict);
+        assert_eq!(tokens, vec!["parakeetTdt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn harvest_disabled_skips_bus() {
+        let cfg = ContextConfig {
+            harvest_enabled: false,
+            project_dirs: vec![],
+        };
+        let dict = HashSet::new();
+        let snap = harvest_on_dictate(&cfg, &dict, "Hello Bastiat now").await;
+        assert!(snap.ax_tokens.is_empty());
+        assert!(snap.surrounding_tokens.is_empty());
+        assert!(snap.ide_tokens.is_empty());
+        assert!(snap.error.is_none());
+        assert!(snap.window_name.is_empty());
+    }
+
+    #[tokio::test]
+    async fn harvest_on_dictate_filters_surrounding_offline() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("main.rs"), "fn parakeetTdt() {}\n").unwrap();
+        let cfg = ContextConfig {
+            harvest_enabled: true,
+            project_dirs: vec![dir.path().to_string_lossy().into_owned()],
+        };
+        let dict = HashSet::from([("hello".into()), ("file".into())]);
+        let snap = harvest_on_dictate(&cfg, &dict, "Hello File parakeetCtx").await;
+        // Surrounding + IDE filtered; AT-SPI soft-fails OK without a11y bus.
+        assert!(snap.surrounding_tokens.contains(&"parakeetCtx".to_string()));
+        assert!(!snap.surrounding_tokens.iter().any(|t| t == "Hello"));
+        assert!(!snap.surrounding_tokens.iter().any(|t| t == "File"));
+        assert!(snap.ide_tokens.contains(&"parakeetTdt".to_string()));
+        // ax may be empty with error=Some when bus missing — never panic
+        let _ = snap.error;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires session a11y bus"]
+    async fn live_atspi_smoke() {
+        let snap = harvest_atspi_focused().await;
+        // soft-fail OK in headless CI
+        let _ = snap;
     }
 }

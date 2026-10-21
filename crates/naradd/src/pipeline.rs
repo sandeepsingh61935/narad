@@ -1,5 +1,6 @@
 //! Dictation session: idle → listening → processing → inserted|copied|cancelled|error|undone → idle.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use narad_core::store::{HistoryStore, InsertStatus, NewHistoryEntry};
 use narad_dbus::{SessionState, OBJECT_PATH};
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use zbus::Connection;
 
 use crate::asr::{self, AsrEngine, Tier2ClauseFn, TwoTierAsrEngine};
 use crate::audio::{self, CaptureHandle};
 use crate::config::NaradConfig;
+use crate::context;
 use crate::denoise;
 use crate::insert::{self, InsertOutcome};
 use crate::ipc::DaemonIpc;
@@ -93,6 +95,10 @@ struct SessionRuntime {
     clausal_commits: Vec<String>,
     /// Sample index where the current uncommitted clause begins (FR-ASR-7).
     clause_start_sample: usize,
+    /// Screen / surrounding / IDE tokens from the latest dictate-start harvest (FR-CTX-3/4).
+    harvest_screen_terms: Vec<String>,
+    /// Window-title tokens from the latest harvest (WINDOW_TITLE_BOOST).
+    harvest_title_terms: Vec<String>,
 }
 
 struct PipelineInner {
@@ -203,6 +209,8 @@ impl PipelineHandle {
                     selection_context: None,
                     clausal_commits: Vec::new(),
                     clause_start_sample: 0,
+                    harvest_screen_terms: Vec::new(),
+                    harvest_title_terms: Vec::new(),
                 }),
                 store: Mutex::new(store),
                 asr: Mutex::new(asr),
@@ -991,12 +999,74 @@ impl PipelineHandle {
         };
 
         self.emit_state(SessionState::LISTENING).await;
+        // Harvest before pumps so ArcSwap + stream trie include screen terms (FR-CTX-3/4).
+        self.apply_dictate_harvest().await;
         self.spawn_level_pump(rms_bits);
         self.spawn_streaming_pump(listen_gen);
         self.spawn_max_duration_timer(listen_gen);
         self.spawn_silence_timer(listen_gen);
         info!("listening");
         Ok(())
+    }
+
+    /// On-dictate harvest → rebuild bias trie with screen terms at SCREEN_CONTEXT_BOOST.
+    ///
+    /// Soft-fails (empty terms) when harvest is disabled or AT-SPI is absent. Public so
+    /// integration tests can exercise the seam without starting audio capture.
+    pub async fn apply_dictate_harvest(&self) {
+        let surrounding = self
+            .inner
+            .ibus_engine
+            .lock()
+            .ok()
+            .map(|e| e.surrounding_text.clone())
+            .unwrap_or_default();
+
+        let dict_set: HashSet<String> = self
+            .inner
+            .config
+            .vocabulary
+            .iter()
+            .map(|r| r.written.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let snap =
+            context::harvest_on_dictate(&self.inner.config.context, &dict_set, &surrounding).await;
+
+        let mut screen = snap.ax_tokens;
+        screen.extend(snap.surrounding_tokens);
+        screen.extend(snap.ide_tokens);
+
+        let title: Vec<String> = snap
+            .window_name
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(str::trim)
+            .filter(|w| w.len() >= 3)
+            .map(|s| s.to_string())
+            .collect();
+
+        if let Some(err) = snap.error.as_deref() {
+            debug!(error = %err, "dictate harvest soft-fail");
+        }
+
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.harvest_screen_terms = screen.clone();
+            st.harvest_title_terms = title.clone();
+        }
+
+        if let Err(err) = hot_swap_context_trie(self, &screen, &title) {
+            warn!(error = %err, "dictate harvest trie hot-swap failed");
+        }
+    }
+
+    /// Latest harvest screen/title terms retained for pump rebuilds and dwell hot-swaps.
+    pub fn harvest_terms(&self) -> (Vec<String>, Vec<String>) {
+        self.inner
+            .state
+            .lock()
+            .map(|st| (st.harvest_screen_terms.clone(), st.harvest_title_terms.clone()))
+            .unwrap_or_default()
     }
 
     /// Hard max recording length (FR-AUD-3). `0` disables this cap only.
@@ -1104,10 +1174,12 @@ impl PipelineHandle {
         });
     }
 
-    /// Builds a ContextBiasingTrie populated with vocabulary and app profile terms (ADR-0003).
+    /// Builds a ContextBiasingTrie populated with vocabulary, app profile, and harvest terms (ADR-0003 / FR-CTX-4).
     fn build_context_trie(
         config: &NaradConfig,
         focused_app: Option<&str>,
+        screen_terms: &[String],
+        title_terms: &[String],
     ) -> Arc<crate::asr::ContextBiasingTrie> {
         let mut trie = crate::asr::ContextBiasingTrie::new();
         let app_prof = focused_app.and_then(|app| config.find_profile(app));
@@ -1118,6 +1190,18 @@ impl PipelineHandle {
             .filter(|s| !s.is_empty())
             .collect();
         trie.populate_context(app_prof, &vocab_phrases, None);
+        for term in screen_terms {
+            let p = term.trim();
+            if !p.is_empty() {
+                trie.insert(p, asr::SCREEN_CONTEXT_BOOST);
+            }
+        }
+        for term in title_terms {
+            let p = term.trim();
+            if !p.is_empty() {
+                trie.insert(p, asr::WINDOW_TITLE_BOOST);
+            }
+        }
         trie.into_shared()
     }
 
@@ -1213,8 +1297,13 @@ impl PipelineHandle {
                 .and_then(|st| st.focused_app.clone());
             let mut last_focused_app = initial_app.clone();
 
-            let shared_trie =
-                PipelineHandle::build_context_trie(&handle.inner.config, initial_app.as_deref());
+            let (screen0, title0) = handle.harvest_terms();
+            let shared_trie = PipelineHandle::build_context_trie(
+                &handle.inner.config,
+                initial_app.as_deref(),
+                &screen0,
+                &title0,
+            );
             stream.set_context_trie(Arc::clone(&shared_trie));
             handle.set_online_context_trie(Arc::clone(&shared_trie));
             if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
@@ -1249,9 +1338,12 @@ impl PipelineHandle {
                     .and_then(|st| st.focused_app.clone());
                 if current_app != last_focused_app {
                     last_focused_app = current_app.clone();
+                    let (screen, title) = handle.harvest_terms();
                     let shared = PipelineHandle::build_context_trie(
                         &handle.inner.config,
                         current_app.as_deref(),
+                        &screen,
+                        &title,
                     );
                     stream.set_context_trie(Arc::clone(&shared));
                     handle.set_online_context_trie(shared);
@@ -1945,7 +2037,8 @@ impl PipelineHandle {
             }) {
                 warn!(error = %err, "undo auto_correction invalidate failed");
             }
-            if let Err(err) = hot_swap_context_trie(self, &[], &[]) {
+            let (screen, title) = self.harvest_terms();
+            if let Err(err) = hot_swap_context_trie(self, &screen, &title) {
                 warn!(error = %err, "undo trie hot-swap failed");
             }
         }
@@ -2776,7 +2869,8 @@ impl PipelineHandle {
                     learn_dwell_corrections(store, &pairs)?;
                     Ok(())
                 })?;
-                if let Err(err) = hot_swap_context_trie(self, &[], &[]) {
+                let (screen, title) = self.harvest_terms();
+                if let Err(err) = hot_swap_context_trie(self, &screen, &title) {
                     warn!(error = %err, "dwell learn trie hot-swap failed");
                 }
                 // Leave active_dwell in Corrected so undo_last can invalidate.

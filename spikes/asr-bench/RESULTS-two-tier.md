@@ -81,3 +81,15 @@ BENCH_JSON_OUT=/tmp/narad-two-tier-gate.json ./target/release/poc-comparative-as
 > The law perverted, the law and in its wake, all the collective forces of the nation, the law. I say not only diverted from its proper direction, but made to pursue one entirely contrary. The law becomes a tool of every kind of avarice instead of being its set. The law became of that very iniquity which it pervades its mission to punish truly this is a serious fact, if it exists and one to which I fail bound to call the attention of my fellow citizens.
 
 **Encode proof:** recognizer create with `bpe.vocab` succeeded; sherpa did not log encode-skip. Prior score=2.0 + `THE LAW` produced 43.7% WER (loop); tuned lexicon + 1.5 clears the &lt;10% biased gate (6 edits ≤ 8).
+
+### Control — unrelated lexicon (overgeneralization check)
+
+Same binary path/config (`hotwords_score=1.5`, `bpe.vocab`), but hotwords replaced with off-domain programming phrases (`PIPELINE`, `DOCKER COMPOSE`, `KUBERNETES`, `ASYNC AWAIT`, …). JSON: `/tmp/narad-two-tier-gate-unrelated.json`.
+
+| Path | WER | Stop tail | Notes |
+|------|-----|-----------|-------|
+| Raw (no hotwords) | **17.2%** (15/87) | — | baseline |
+| Bastiat / on-screen lexicon | **6.9%** (6/87) | **204.3 ms** | FR-CTX-4 simulation for this passage |
+| Unrelated programming lexicon | **18.4%** (16/87) | **198.7 ms** | ≈ raw; no free lunch from beam+BPE alone |
+
+Conclusion: the &lt;10% biased pass is **lexicon-specific** (relevant screen terms), not decoder overfit. Unrelated hotwords do not improve WER.

@@ -10,7 +10,7 @@ use std::time::Duration;
 use atspi::connection::set_session_accessibility;
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 use atspi::proxy::proxy_ext::ProxyExt;
-use atspi::{AccessibilityConnection, State};
+use atspi::{AccessibilityConnection, Role, State, StateSet};
 use tracing::debug;
 
 use crate::config::ContextConfig;
@@ -34,9 +34,12 @@ const AX_TEXT_MAX_CHARS: i32 = 512;
 #[derive(Debug, Clone, Default)]
 pub struct HarvestSnapshot {
     pub window_name: String,
+    /// Per-source filtered tokens (debug / tests).
     pub ax_tokens: Vec<String>,
     pub surrounding_tokens: Vec<String>,
     pub ide_tokens: Vec<String>,
+    /// Filtered union of ax+surrounding+ide, capped at [`HARVEST_MAX_TOKENS`] for the trie.
+    pub screen_terms: Vec<String>,
     /// Soft-fail reason (missing a11y bus, timeout, crawl error). Never panics.
     pub error: Option<String>,
 }
@@ -66,7 +69,9 @@ pub async fn harvest_atspi_focused() -> HarvestSnapshot {
 ///
 /// 1. `!cfg.harvest_enabled` → empty snapshot, no bus calls.
 /// 2. Else join the three sources under a [`HARVEST_TIMEOUT_MS`] budget.
-/// 3. [`filter_harvest_tokens`] each source into [`HarvestSnapshot`] fields.
+/// 3. Concatenate raw sources, then one [`filter_harvest_tokens`] into
+///    [`HarvestSnapshot::screen_terms`] (cap [`HARVEST_MAX_TOKENS`]).
+///    Per-source fields keep separately filtered views for debug/tests.
 pub async fn harvest_on_dictate(
     cfg: &ContextConfig,
     dictionary: &HashSet<String>,
@@ -96,20 +101,31 @@ pub async fn harvest_on_dictate(
     .await;
 
     match timed {
-        Ok((ax_snap, surrounding_raw, ide_raw)) => HarvestSnapshot {
-            window_name: ax_snap.window_name,
-            ax_tokens: filter_harvest_tokens(ax_snap.ax_tokens, dictionary),
-            surrounding_tokens: filter_harvest_tokens(surrounding_raw, dictionary),
-            ide_tokens: filter_harvest_tokens(ide_raw, dictionary),
-            error: ax_snap.error,
-        },
+        Ok((ax_snap, surrounding_raw, ide_raw)) => {
+            let mut union = Vec::with_capacity(
+                ax_snap.ax_tokens.len() + surrounding_raw.len() + ide_raw.len(),
+            );
+            union.extend(ax_snap.ax_tokens.iter().cloned());
+            union.extend(surrounding_raw.iter().cloned());
+            union.extend(ide_raw.iter().cloned());
+            let screen_terms = filter_harvest_tokens(union, dictionary);
+            HarvestSnapshot {
+                window_name: ax_snap.window_name,
+                ax_tokens: filter_harvest_tokens(ax_snap.ax_tokens, dictionary),
+                surrounding_tokens: filter_harvest_tokens(surrounding_raw, dictionary),
+                ide_tokens: filter_harvest_tokens(ide_raw, dictionary),
+                screen_terms,
+                error: ax_snap.error,
+            }
+        }
         Err(_) => {
             // Best-effort partial: surrounding is sync-cheap; drop AT-SPI / IDE.
+            let surrounding_raw = tokens_from_surrounding(surrounding_text);
+            let surrounding_tokens = filter_harvest_tokens(surrounding_raw.clone(), dictionary);
+            let screen_terms = filter_harvest_tokens(surrounding_raw, dictionary);
             HarvestSnapshot {
-                surrounding_tokens: filter_harvest_tokens(
-                    tokens_from_surrounding(surrounding_text),
-                    dictionary,
-                ),
+                surrounding_tokens,
+                screen_terms,
                 error: Some(format!(
                     "harvest timed out after {HARVEST_TIMEOUT_MS}ms"
                 )),
@@ -208,6 +224,12 @@ async fn crawl_ax_names(root: &AccessibleProxy<'_>) -> Vec<String> {
 }
 
 async fn collect_node_strings(node: &AccessibleProxy<'_>, out: &mut Vec<String>) {
+    if let Ok(role) = node.get_role().await {
+        let states = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
+        if should_skip_ax_node(role, states) {
+            return;
+        }
+    }
     if let Ok(name) = node.name().await {
         out.extend(extract_identifiers(&name));
     }
@@ -223,6 +245,14 @@ async fn collect_node_strings(node: &AccessibleProxy<'_>, out: &mut Vec<String>)
             }
         }
     }
+}
+
+/// Whether an AT-SPI node must be excluded from harvest text collection.
+///
+/// Skips [`Role::PasswordText`]. atspi 0.30 has no `Protected` state;
+/// [`State::Sensitive`] means "enabled for interaction", not secret — ignored.
+pub fn should_skip_ax_node(role: Role, _states: StateSet) -> bool {
+    matches!(role, Role::PasswordText)
 }
 
 async fn enqueue_children<'a>(
@@ -587,6 +617,18 @@ mod tests {
         assert_eq!(tokens, vec!["parakeetTdt".to_string()]);
     }
 
+    #[test]
+    fn should_skip_password_text_role() {
+        assert!(should_skip_ax_node(Role::PasswordText, StateSet::empty()));
+        assert!(!should_skip_ax_node(Role::Text, StateSet::empty()));
+        assert!(!should_skip_ax_node(Role::Entry, StateSet::empty()));
+        // State::Sensitive means enabled-for-input, not secret.
+        assert!(!should_skip_ax_node(
+            Role::Entry,
+            StateSet::new(State::Sensitive)
+        ));
+    }
+
     #[tokio::test]
     async fn harvest_disabled_skips_bus() {
         let cfg = ContextConfig {
@@ -598,6 +640,7 @@ mod tests {
         assert!(snap.ax_tokens.is_empty());
         assert!(snap.surrounding_tokens.is_empty());
         assert!(snap.ide_tokens.is_empty());
+        assert!(snap.screen_terms.is_empty());
         assert!(snap.error.is_none());
         assert!(snap.window_name.is_empty());
     }
@@ -617,8 +660,43 @@ mod tests {
         assert!(!snap.surrounding_tokens.iter().any(|t| t == "Hello"));
         assert!(!snap.surrounding_tokens.iter().any(|t| t == "File"));
         assert!(snap.ide_tokens.contains(&"parakeetTdt".to_string()));
+        assert!(snap.screen_terms.contains(&"parakeetCtx".to_string()));
+        assert!(snap.screen_terms.contains(&"parakeetTdt".to_string()));
         // ax may be empty with error=Some when bus missing — never panic
         let _ = snap.error;
+    }
+
+    #[tokio::test]
+    async fn harvest_union_caps_screen_terms_at_64() {
+        let dir = tempdir().unwrap();
+        // 50 IDE symbols
+        let mut ide_src = String::new();
+        for i in 0..50 {
+            ide_src.push_str(&format!("fn IdeSym{i}xyz() {{}}\n"));
+        }
+        fs::write(dir.path().join("main.rs"), &ide_src).unwrap();
+        // 50 surrounding tokens (distinct from IDE)
+        let surrounding: String = (0..50)
+            .map(|i| format!("SurrTok{i}xyz"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cfg = ContextConfig {
+            harvest_enabled: true,
+            project_dirs: vec![dir.path().to_string_lossy().into_owned()],
+        };
+        let dict = HashSet::new();
+        let snap = harvest_on_dictate(&cfg, &dict, &surrounding).await;
+        let raw_count = snap.surrounding_tokens.len() + snap.ide_tokens.len() + snap.ax_tokens.len();
+        assert!(
+            raw_count >= 80,
+            "need 80+ per-source tokens to stress union cap, got {raw_count}"
+        );
+        assert!(
+            snap.screen_terms.len() <= HARVEST_MAX_TOKENS,
+            "union must be ≤{HARVEST_MAX_TOKENS}, got {}",
+            snap.screen_terms.len()
+        );
+        assert_eq!(snap.screen_terms.len(), HARVEST_MAX_TOKENS);
     }
 
     #[tokio::test]

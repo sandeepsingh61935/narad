@@ -1034,9 +1034,8 @@ impl PipelineHandle {
         let snap =
             context::harvest_on_dictate(&self.inner.config.context, &dict_set, &surrounding).await;
 
-        let mut screen = snap.ax_tokens;
-        screen.extend(snap.surrounding_tokens);
-        screen.extend(snap.ide_tokens);
+        // Union already capped in harvest_on_dictate (≤ HARVEST_MAX_TOKENS).
+        let screen = snap.screen_terms;
 
         let title: Vec<String> = snap
             .window_name

@@ -1,6 +1,6 @@
 # ADR-0011: Two-Tier Asynchronous Dictation Engine with Clausal ASR Commit and Screen Context Harvesting
 
-- **Status:** Accepted (2026-10-20); empirical DRIFT recorded 2026-10-20 (see Consequences)
+- **Status:** Accepted (2026-10-20); empirical DRIFT recorded 2026-10-20; bpe.vocab + CTX harvest amend 2026-10-21 (see Consequences)
 - **Supersedes:** Decision #1 (`parakeet-ctc-110m-int8` default) in `docs/REQUIREMENTS.md`
 - **Evidence:** `spikes/asr-bench/RESULTS-two-tier.md` (`87.wav` gate)
 
@@ -45,7 +45,7 @@ Adopt the **Two-Tier Asynchronous Dictation Engine** combining Apple Siri-style 
 ## Consequences
 
 - **Latency:** Instant pre-edit visual feedback (<10ms chunk path). Post-speech insertion uses a ≤1.5s trailing-clause decode; measured stop-tail on `87.wav` is **242.3 ms** (PASS vs <250 ms gate; aspirational <200 ms / 193 ms figure not met on this host).
-- **Accuracy (DRIFT vs early spike):** Full-buffer Tier-2 TDT on `87.wav` measures **17.2%** WER raw (15/87) and **16.1%** with beam-only “biased” path (14/87). Early Decision prose citing **13.8%** WER and **<10%** with hotwords is **not** reproduced on this hardware/models. The stock NeMo TDT v2-int8 pack ships no `bpe.model`, so true hotword/`bpe_vocab` biasing is not exercisable yet (Encode hotwords skipped). Human waived the WER acceptance gates for local merge; stop-latency and RSS-flatness gates passed. Source: `spikes/asr-bench/RESULTS-two-tier.md`.
+- **Accuracy (DRIFT vs early spike):** Full-buffer Tier-2 TDT on `87.wav` measures **17.2%** WER raw (15/87). Early Decision prose citing **13.8%** WER is **not** reproduced raw. With shipped `bpe.vocab` + tuned Bastiat lexicon, biased path measures **6.9%** WER (6/87) PASS vs &lt;10%; unrelated-lexicon control **18.4%** (lexicon-specific, not decoder overfit). Pre-`bpe.vocab` beam-only path was **16.1%**. Stop-latency and RSS-flatness gates passed. Source: `spikes/asr-bench/RESULTS-two-tier.md`.
 - **Resource Footprint:** Dual-model RSS is higher than the early ~1.8GB estimate; gate run saw ~2.3–2.7GB with RSS ratio 1.144 (PASS ≤1.15). CPU usage during active speech occupies 2–4 cores briefly during clausal pauses, returning to near-zero when idle.
 - **UI Decoupling:** GNOME HUD is reduced to a clean, non-intrusive 16-band audio visualizer, eliminating UI lag and cursor contention.
-- **Follow-ups (out of scope for this ADR amend):** ship TDT `bpe.model` / real hotwords; FR-CTX-4 AT-SPI harvest into the biasing trie; optional re-open of WER gate when biasing is real.
+- **Follow-ups status (2026-10-21):** TDT `bpe.model`/`bpe.vocab` + real hotword encode — **shipped** (Part A on main @ `575e1a8`). FR-CTX-3/4 AT-SPI + surrounding + project-dir harvest into biasing trie — **seams landed on `feat/ctx-harvest`** (ContextConfig, filters, AT-SPI soft-fail, pipeline wire, Privacy UI; awaiting human merge to main).

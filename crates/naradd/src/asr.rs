@@ -1419,20 +1419,20 @@ pub fn try_load_online(model_id: &str) -> Option<OnlineAsrEngine> {
     OnlineAsrEngine::try_load(model_id)
 }
 
-/// Set `bpe_vocab` / `modeling_unit=bpe` when `bpe.model` exists (hotword encoding).
+/// Set `bpe_vocab` / `modeling_unit=bpe` when `bpe.vocab` exists (hotword encoding).
 pub fn apply_online_bpe_vocab(config: &mut OnlineRecognizerConfig, model_dir: &Path) {
-    let bpe = model_dir.join("bpe.model");
-    if bpe.is_file() {
-        config.model_config.bpe_vocab = Some(bpe.display().to_string());
+    let vocab = model_dir.join("bpe.vocab");
+    if vocab.is_file() {
+        config.model_config.bpe_vocab = Some(vocab.display().to_string());
         config.model_config.modeling_unit = Some("bpe".into());
     }
 }
 
 /// Offline equivalent of [`apply_online_bpe_vocab`] for Tier-2 hotword encoding.
 pub fn apply_offline_bpe_vocab(config: &mut OfflineRecognizerConfig, model_dir: &Path) {
-    let bpe = model_dir.join("bpe.model");
-    if bpe.is_file() {
-        config.model_config.bpe_vocab = Some(bpe.display().to_string());
+    let vocab = model_dir.join("bpe.vocab");
+    if vocab.is_file() {
+        config.model_config.bpe_vocab = Some(vocab.display().to_string());
         config.model_config.modeling_unit = Some("bpe".into());
     }
 }
@@ -2432,7 +2432,7 @@ mod tests {
     #[test]
     fn apply_online_bpe_vocab_sets_fields_when_bpe_model_present() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(dir.path().join("bpe.model"), b"fake").unwrap();
+        std::fs::write(dir.path().join("bpe.vocab"), "▁the\t-1.0\n").unwrap();
         let mut config = OnlineRecognizerConfig::default();
         apply_online_bpe_vocab(&mut config, dir.path());
         assert!(config
@@ -2440,7 +2440,7 @@ mod tests {
             .bpe_vocab
             .as_deref()
             .unwrap()
-            .ends_with("bpe.model"));
+            .ends_with("bpe.vocab"));
         assert_eq!(config.model_config.modeling_unit.as_deref(), Some("bpe"));
 
         let empty = tempfile::TempDir::new().expect("tempdir");
@@ -2450,9 +2450,30 @@ mod tests {
     }
 
     #[test]
+    fn apply_offline_bpe_vocab_prefers_bpe_vocab_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bpe.model"), b"not-used-as-vocab").unwrap();
+        std::fs::write(dir.path().join("bpe.vocab"), "▁the\t-1.0\n").unwrap();
+        let mut config = OfflineRecognizerConfig::default();
+        apply_offline_bpe_vocab(&mut config, dir.path());
+        let path = config.model_config.bpe_vocab.expect("bpe_vocab set");
+        assert!(path.ends_with("bpe.vocab"), "got {path}");
+        assert_eq!(config.model_config.modeling_unit.as_deref(), Some("bpe"));
+    }
+
+    #[test]
+    fn apply_offline_bpe_vocab_noop_without_vocab() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bpe.model"), b"orphan-model").unwrap();
+        let mut config = OfflineRecognizerConfig::default();
+        apply_offline_bpe_vocab(&mut config, dir.path());
+        assert!(config.model_config.bpe_vocab.is_none());
+    }
+
+    #[test]
     fn apply_offline_bpe_vocab_sets_fields_when_bpe_model_present() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(dir.path().join("bpe.model"), b"fake").unwrap();
+        std::fs::write(dir.path().join("bpe.vocab"), "▁the\t-1.0\n").unwrap();
         let mut config = OfflineRecognizerConfig::default();
         apply_offline_bpe_vocab(&mut config, dir.path());
         assert!(config
@@ -2460,7 +2481,7 @@ mod tests {
             .bpe_vocab
             .as_deref()
             .unwrap()
-            .ends_with("bpe.model"));
+            .ends_with("bpe.vocab"));
         assert_eq!(config.model_config.modeling_unit.as_deref(), Some("bpe"));
 
         let empty = tempfile::TempDir::new().expect("tempdir");

@@ -235,6 +235,23 @@ async fn harvest_uses_disk_project_dirs_when_memory_dirs_empty() {
 }
 
 #[test]
+fn set_harvest_window_name_for_test_filters_chrome_keeps_domain() {
+    let mut cfg = NaradConfig::default();
+    cfg.vocabulary.clear();
+    let (_dir, pipe) = test_pipe(cfg);
+    pipe.set_harvest_window_name_for_test("File — Bastiat.rs - Visual Studio Code");
+    let (_screen, title) = pipe.harvest_terms();
+    assert!(
+        title.iter().any(|t| t == "Bastiat"),
+        "expected Bastiat in title terms: {title:?}"
+    );
+    assert!(!title.iter().any(|t| t.eq_ignore_ascii_case("File")));
+    assert!(!title.iter().any(|t| t.eq_ignore_ascii_case("Visual")));
+    assert!(!title.iter().any(|t| t.eq_ignore_ascii_case("Studio")));
+    assert!(!title.iter().any(|t| t.eq_ignore_ascii_case("Code")));
+}
+
+#[test]
 fn commit_applies_surrounding_format_after_period_space() {
     let (_dir, pipe) = test_pipe(NaradConfig::default());
     // "Hello world. " → next clause must capitalize via format_surrounding_context.

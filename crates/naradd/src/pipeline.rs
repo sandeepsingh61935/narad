@@ -2916,6 +2916,22 @@ impl PipelineHandle {
         }
     }
 
+    /// Test helper: filter `window_name` like dictate harvest and store `harvest_title_terms`.
+    pub fn set_harvest_window_name_for_test(&self, window_name: &str) {
+        let dict_set: HashSet<String> = self
+            .inner
+            .config
+            .vocabulary
+            .iter()
+            .map(|r| r.written.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let title = context::tokens_from_window_title(window_name, &dict_set);
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.harvest_title_terms = title;
+        }
+    }
+
     /// Test/helper: emit an IBus `UpdatePreeditText`-equivalent update on the engine.
     pub fn update_preedit_for_test(&self, text: &str) {
         if let Ok(mut ibus) = self.inner.ibus_engine.lock() {

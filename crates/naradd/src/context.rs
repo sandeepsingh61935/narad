@@ -68,10 +68,14 @@ pub async fn harvest_atspi_focused() -> HarvestSnapshot {
 /// Orchestrate AT-SPI + surrounding + project-symbol harvest for dictate start.
 ///
 /// 1. `!cfg.harvest_enabled` → empty snapshot, no bus calls.
-/// 2. Else join the three sources under a [`HARVEST_TIMEOUT_MS`] budget.
+/// 2. Else run AT-SPI + IDE under a shared [`HARVEST_TIMEOUT_MS`] deadline;
+///    surrounding is sync-cheap and always collected.
 /// 3. Concatenate raw sources, then one [`filter_harvest_tokens`] into
 ///    [`HarvestSnapshot::screen_terms`] (cap [`HARVEST_MAX_TOKENS`]).
 ///    Per-source fields keep separately filtered views for debug/tests.
+///
+/// IDE scan starts immediately on the blocking pool so a finished project-dir
+/// walk is kept even when AT-SPI burns the whole budget.
 pub async fn harvest_on_dictate(
     cfg: &ContextConfig,
     dictionary: &HashSet<String>,
@@ -82,56 +86,44 @@ pub async fn harvest_on_dictate(
     }
 
     let dirs: Vec<PathBuf> = cfg.project_dirs.iter().map(PathBuf::from).collect();
-    let surrounding = surrounding_text.to_owned();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(HARVEST_TIMEOUT_MS);
 
-    let timed = tokio::time::timeout(Duration::from_millis(HARVEST_TIMEOUT_MS), async {
-        let dirs_bg = dirs.clone();
-        let (ax_snap, surrounding_raw, ide_raw) = tokio::join!(
-            harvest_atspi_focused(),
-            async { tokens_from_surrounding(&surrounding) },
-            async {
-                match tokio::task::spawn_blocking(move || scan_project_symbols(&dirs_bg)).await {
-                    Ok(v) => v,
-                    Err(_) => Vec::new(),
-                }
-            }
-        );
-        (ax_snap, surrounding_raw, ide_raw)
-    })
-    .await;
+    let ide_handle =
+        tokio::task::spawn_blocking(move || scan_project_symbols(&dirs));
 
-    match timed {
-        Ok((ax_snap, surrounding_raw, ide_raw)) => {
-            let mut union = Vec::with_capacity(
-                ax_snap.ax_tokens.len() + surrounding_raw.len() + ide_raw.len(),
-            );
-            union.extend(ax_snap.ax_tokens.iter().cloned());
-            union.extend(surrounding_raw.iter().cloned());
-            union.extend(ide_raw.iter().cloned());
-            let screen_terms = filter_harvest_tokens(union, dictionary);
-            HarvestSnapshot {
-                window_name: ax_snap.window_name,
-                ax_tokens: filter_harvest_tokens(ax_snap.ax_tokens, dictionary),
-                surrounding_tokens: filter_harvest_tokens(surrounding_raw, dictionary),
-                ide_tokens: filter_harvest_tokens(ide_raw, dictionary),
-                screen_terms,
-                error: ax_snap.error,
-            }
-        }
-        Err(_) => {
-            // Best-effort partial: surrounding is sync-cheap; drop AT-SPI / IDE.
-            let surrounding_raw = tokens_from_surrounding(surrounding_text);
-            let surrounding_tokens = filter_harvest_tokens(surrounding_raw.clone(), dictionary);
-            let screen_terms = filter_harvest_tokens(surrounding_raw, dictionary);
-            HarvestSnapshot {
-                surrounding_tokens,
-                screen_terms,
-                error: Some(format!(
-                    "harvest timed out after {HARVEST_TIMEOUT_MS}ms"
-                )),
-                ..Default::default()
-            }
-        }
+    let ax_snap = match tokio::time::timeout_at(deadline, harvest_atspi_focused()).await {
+        Ok(snap) => snap,
+        Err(_) => HarvestSnapshot {
+            error: Some(format!(
+                "harvest timed out after {HARVEST_TIMEOUT_MS}ms"
+            )),
+            ..Default::default()
+        },
+    };
+
+    let surrounding_raw = tokens_from_surrounding(surrounding_text);
+    // Already-complete JoinHandles resolve even if the deadline has passed.
+    let ide_raw = match tokio::time::timeout_at(deadline, ide_handle).await {
+        Ok(Ok(v)) => v,
+        _ => Vec::new(),
+    };
+
+    let mut union = Vec::with_capacity(
+        ax_snap.ax_tokens.len() + surrounding_raw.len() + ide_raw.len(),
+    );
+    union.extend(ax_snap.ax_tokens.iter().cloned());
+    union.extend(surrounding_raw.iter().cloned());
+    union.extend(ide_raw.iter().cloned());
+    let screen_terms = filter_harvest_tokens(union, dictionary);
+
+    HarvestSnapshot {
+        window_name: ax_snap.window_name,
+        ax_tokens: filter_harvest_tokens(ax_snap.ax_tokens, dictionary),
+        surrounding_tokens: filter_harvest_tokens(surrounding_raw, dictionary),
+        ide_tokens: filter_harvest_tokens(ide_raw, dictionary),
+        screen_terms,
+        error: ax_snap.error,
     }
 }
 

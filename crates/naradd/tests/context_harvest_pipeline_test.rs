@@ -170,6 +170,70 @@ async fn harvest_respects_disk_harvest_enabled_without_rebuild() {
     assert!(title.is_empty(), "title empty when harvest disabled: {title:?}");
 }
 
+#[tokio::test]
+async fn harvest_respects_disk_harvest_enabled_true_over_memory_false() {
+    let xdg = tempfile::tempdir().unwrap();
+    let cfg_dir = xdg.path().join("narad");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "\n[context]\nharvest_enabled = true\nproject_dirs = []\n",
+    )
+    .unwrap();
+    let _xdg_guard = XdgConfigHomeGuard::lock_and_set(xdg.path()).await;
+
+    let mut mem = NaradConfig::default();
+    mem.context.harvest_enabled = false;
+    mem.context.project_dirs.clear();
+    mem.vocabulary.clear();
+    let (_dir, pipe) = test_pipe(mem);
+    pipe.set_ibus_surrounding_text("Hello Bastiat now", 17, 17);
+    pipe.apply_dictate_harvest().await;
+    let (screen, _title) = pipe.harvest_terms();
+    assert!(
+        screen.iter().any(|t| t.eq_ignore_ascii_case("Bastiat")),
+        "disk harvest_enabled=true must win over memory false: {screen:?}"
+    );
+}
+
+#[tokio::test]
+async fn harvest_uses_disk_project_dirs_when_memory_dirs_empty() {
+    let proj = tempfile::tempdir().unwrap();
+    std::fs::write(
+        proj.path().join("unique_mod.rs"),
+        "fn ziggurat_harvest_token() {}\n",
+    )
+    .unwrap();
+
+    let xdg = tempfile::tempdir().unwrap();
+    let cfg_dir = xdg.path().join("narad");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let proj_path = proj.path().display().to_string();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "\n[context]\nharvest_enabled = true\nproject_dirs = [\"{}\"]\n",
+            proj_path.replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let _xdg_guard = XdgConfigHomeGuard::lock_and_set(xdg.path()).await;
+
+    let mut mem = NaradConfig::default();
+    mem.context.harvest_enabled = true;
+    mem.context.project_dirs.clear(); // memory empty — disk must supply dir
+    mem.vocabulary.clear();
+    let (_dir, pipe) = test_pipe(mem);
+    pipe.apply_dictate_harvest().await;
+    let (screen, _title) = pipe.harvest_terms();
+    assert!(
+        screen
+            .iter()
+            .any(|t| t.contains("ziggurat_harvest_token") || t == "ziggurat_harvest_token"),
+        "disk project_dirs must be scanned: {screen:?}"
+    );
+}
+
 #[test]
 fn commit_applies_surrounding_format_after_period_space() {
     let (_dir, pipe) = test_pipe(NaradConfig::default());

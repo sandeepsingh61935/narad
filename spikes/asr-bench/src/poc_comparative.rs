@@ -19,24 +19,23 @@ const GROUND_TRUTH: &str = "The law perverted! The law—and, in its wake, all t
 
 /// Context lexicon simulating AT-SPI / screen scrape of Bastiat passage (ADR-0011).
 /// Orthographic phrases; sherpa encodes via `bpe.vocab` when modeling_unit=bpe.
+/// Avoid ultra-common unigrams ("THE LAW", "NATION", …) — they loop the beam.
 const HOTWORD_PHRASES: &[&str] = &[
-    "THE LAW",
     "PERVERTED",
     "IN ITS WAKE",
     "COLLECTIVE FORCES",
-    "NATION",
     "DIVERTED",
     "PROPER DIRECTION",
-    "PURSUED",
+    "PURSUE",
     "ENTIRELY CONTRARY",
-    "TOOL",
+    "BECOME THE TOOL",
     "AVARICE",
-    "CHECK",
+    "ITS CHECK",
     "GUILTY",
     "INIQUITY",
-    "MISSION",
-    "PUNISH",
-    "CITIZENS",
+    "ITS MISSION",
+    "TO PUNISH",
+    "TRULY",
     "FELLOW CITIZENS",
 ];
 
@@ -271,7 +270,7 @@ fn make_tdt_recognizer(tdt_dir: &Path, biased: bool) -> Result<OfflineRecognizer
         config.model_config.bpe_vocab = Some(vocab.display().to_string());
         config.decoding_method = Some("modified_beam_search".into());
         config.max_active_paths = 4;
-        config.hotwords_score = 2.0;
+        config.hotwords_score = 1.5;
     }
     OfflineRecognizer::create(&config).context("create TDT OfflineRecognizer")
 }

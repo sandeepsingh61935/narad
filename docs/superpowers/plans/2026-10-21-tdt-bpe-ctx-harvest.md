@@ -41,7 +41,9 @@
 
 # Part A — Branch `feat/tdt-bpe`
 
-### Task A1: Extract and check in SentencePiece artifacts
+> Task numbering for SDD: Tasks 1–3 = former A1–A3. Tasks 4–9 = former B1–B6 on `feat/ctx-harvest`.
+
+### Task 1: Extract and check in SentencePiece artifacts
 
 **Files:**
 - Create: `scripts/extract-parakeet-tdt-bpe.py`
@@ -138,7 +140,7 @@ EOF
 
 ---
 
-### Task A2: Fix `apply_*_bpe_vocab` to prefer `bpe.vocab`
+### Task 2: Fix `apply_*_bpe_vocab` to prefer `bpe.vocab`
 
 **Files:**
 - Modify: `crates/naradd/src/asr.rs` (`apply_online_bpe_vocab`, `apply_offline_bpe_vocab`, unit tests ~L2423+)
@@ -227,7 +229,7 @@ EOF
 
 ---
 
-### Task A3: Prove hotword encode + remeasure `87.wav` biased WER
+### Task 3: Prove hotword encode + remeasure `87.wav` biased WER
 
 **Files:**
 - Modify: `spikes/asr-bench/src/poc_comparative.rs` (biased path must load `bpe.vocab` and pass real hotwords)
@@ -303,7 +305,7 @@ Only after human says merge (same as prior Two-Tier close).
 
 Start from updated `main` after Part A merge.
 
-### Task B1: `ContextConfig` + Privacy mirror
+### Task 4: `ContextConfig` + Privacy mirror
 
 **Files:**
 - Modify: `crates/naradd/src/config.rs`
@@ -377,7 +379,7 @@ EOF
 
 ---
 
-### Task B2: Pure harvest filters + IDE symbol scanner (no AT-SPI yet)
+### Task 5: Pure harvest filters + IDE symbol scanner (no AT-SPI yet)
 
 **Files:**
 - Create: `crates/naradd/src/context.rs`
@@ -444,7 +446,7 @@ EOF
 
 ---
 
-### Task B3: AT-SPI active-window harvest (soft-fail)
+### Task 6: AT-SPI active-window harvest (soft-fail)
 
 **Files:**
 - Modify: `crates/naradd/Cargo.toml` (add `atspi` workspace dep if needed)
@@ -522,7 +524,7 @@ EOF
 
 ---
 
-### Task B4: Wire harvest → trie on dictate + surrounding format on commit
+### Task 7: Wire harvest → trie on dictate + surrounding format on commit
 
 **Files:**
 - Modify: `crates/naradd/src/pipeline.rs` (dictate start / stop commit paths)
@@ -598,7 +600,7 @@ EOF
 
 ---
 
-### Task B5: Thin Privacy UI
+### Task 8: Thin Privacy UI
 
 **Files:**
 - Modify: `dashboard/src/routes/settings/privacy/+page.svelte`
@@ -641,7 +643,7 @@ EOF
 
 ---
 
-### Task B6: Docs DRIFT + Branch B merge
+### Task 9: Docs DRIFT + Branch B merge
 
 **Files:**
 - Modify: `docs/adr/0011-two-tier-asynchronous-dictation-engine.md` (follow-ups: mark BPE done if A merged; CTX status)

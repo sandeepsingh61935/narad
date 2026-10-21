@@ -59,21 +59,38 @@ pub fn tokens_from_surrounding(text: &str) -> Vec<String> {
 /// Soft-skips unreadable directories. Extensions: `.rs,.ts,.tsx,.js,.py,.go,.md`.
 /// Max depth 4, max 200 files. Returns unique identifiers (len ≥ 3) in first-seen order.
 pub fn scan_project_symbols(project_dirs: &[PathBuf]) -> Vec<String> {
+    scan_project_symbols_limited(project_dirs, SCAN_MAX_DEPTH, SCAN_MAX_FILES)
+}
+
+fn scan_project_symbols_limited(
+    project_dirs: &[PathBuf],
+    max_depth: usize,
+    max_files: usize,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut files_read = 0usize;
 
     for root in project_dirs {
-        if files_read >= SCAN_MAX_FILES {
+        if files_read >= max_files {
             break;
         }
-        walk_project_dir(root, &mut out, &mut seen, &mut files_read);
+        walk_project_dir(
+            root,
+            max_depth,
+            max_files,
+            &mut out,
+            &mut seen,
+            &mut files_read,
+        );
     }
     out
 }
 
 fn walk_project_dir(
     root: &Path,
+    max_depth: usize,
+    max_files: usize,
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
     files_read: &mut usize,
@@ -83,7 +100,7 @@ fn walk_project_dir(
     };
     if !meta.is_dir() {
         if meta.is_file() {
-            maybe_scan_file(root, out, seen, files_read);
+            maybe_scan_file(root, max_files, out, seen, files_read);
         }
         return;
     }
@@ -93,7 +110,7 @@ fn walk_project_dir(
     queue.push_back((root.to_path_buf(), 0));
 
     while let Some((dir, depth)) = queue.pop_front() {
-        if *files_read >= SCAN_MAX_FILES {
+        if *files_read >= max_files {
             break;
         }
         let entries = match fs::read_dir(&dir) {
@@ -101,7 +118,7 @@ fn walk_project_dir(
             Err(_) => continue, // soft-skip unreadable
         };
         for entry in entries.flatten() {
-            if *files_read >= SCAN_MAX_FILES {
+            if *files_read >= max_files {
                 break;
             }
             let path = entry.path();
@@ -109,11 +126,11 @@ fn walk_project_dir(
                 continue;
             };
             if ft.is_dir() {
-                if depth < SCAN_MAX_DEPTH {
+                if depth < max_depth {
                     queue.push_back((path, depth + 1));
                 }
             } else if ft.is_file() {
-                maybe_scan_file(&path, out, seen, files_read);
+                maybe_scan_file(&path, max_files, out, seen, files_read);
             }
         }
     }
@@ -121,11 +138,12 @@ fn walk_project_dir(
 
 fn maybe_scan_file(
     path: &Path,
+    max_files: usize,
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
     files_read: &mut usize,
 ) {
-    if *files_read >= SCAN_MAX_FILES {
+    if *files_read >= max_files {
         return;
     }
     let ext = path
@@ -279,16 +297,51 @@ mod tests {
     fn scan_project_symbols_caps_files() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        for i in 0..5 {
+        const TOTAL: usize = 5;
+        const CAP: usize = 3;
+        for i in 0..TOTAL {
             let mut f = fs::File::create(root.join(format!("f{i}.rs"))).unwrap();
             writeln!(f, "fn unique_sym_{i}() {{}}").unwrap();
         }
-        let symbols = scan_project_symbols(&[root.to_path_buf()]);
-        for i in 0..5 {
-            assert!(
-                symbols.contains(&format!("unique_sym_{i}")),
-                "missing unique_sym_{i}"
-            );
-        }
+        let symbols = scan_project_symbols_limited(&[root.to_path_buf()], SCAN_MAX_DEPTH, CAP);
+        let found: Vec<_> = symbols
+            .iter()
+            .filter(|s| s.starts_with("unique_sym_"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            found.len(),
+            CAP,
+            "expected exactly {CAP} file-unique symbols, got {found:?}"
+        );
+        let missing = (0..TOTAL)
+            .filter(|i| !found.iter().any(|s| s == &format!("unique_sym_{i}")))
+            .count();
+        assert_eq!(missing, TOTAL - CAP);
+    }
+
+    #[test]
+    fn scan_project_symbols_respects_depth_boundary() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // depth 0
+        fs::write(root.join("root.rs"), "fn sym_depth0() {}\n").unwrap();
+        // depth 4 (a/b/c/d)
+        let d4 = root.join("a").join("b").join("c").join("d");
+        fs::create_dir_all(&d4).unwrap();
+        fs::write(d4.join("d4.rs"), "fn sym_depth4() {}\n").unwrap();
+        // depth 5 (a/b/c/d/e) — beyond SCAN_MAX_DEPTH
+        let d5 = d4.join("e");
+        fs::create_dir_all(&d5).unwrap();
+        fs::write(d5.join("d5.rs"), "fn sym_depth5() {}\n").unwrap();
+
+        let symbols =
+            scan_project_symbols_limited(&[root.to_path_buf()], SCAN_MAX_DEPTH, SCAN_MAX_FILES);
+        assert!(symbols.contains(&"sym_depth0".to_string()));
+        assert!(symbols.contains(&"sym_depth4".to_string()));
+        assert!(
+            !symbols.iter().any(|s| s == "sym_depth5"),
+            "depth-5 file must be skipped at max_depth={SCAN_MAX_DEPTH}"
+        );
     }
 }

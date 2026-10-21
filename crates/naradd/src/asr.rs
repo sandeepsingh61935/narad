@@ -625,13 +625,15 @@ impl ContextBiasingTrie {
     }
 }
 
-/// Rebuild joiner trie from store + screen/title context (Pillar 2, FR-VOC-3).
+/// Rebuild joiner trie from store + config vocab/profile + screen/title (Pillar 2, FR-VOC-3 / FR-CTX-4).
 ///
-/// Boosts: auto_corrections +3.0, dictionary +2.5, screen +1.5, title +1.0.
-/// Dictionary rows are best-effort via `list_dictionary_phrases` when available;
-/// missing API / empty table is a no-op (config vocabulary still uses `populate_context`).
+/// Insert order / boosts: auto_corrections +3.0, store dict + config vocabulary +2.5,
+/// app profile +1.5, screen +1.5, title +1.0. Title is already filtered terms — do not
+/// pass a raw window-title string into `populate_context`.
 pub fn rebuild_context_trie(
     store: &narad_core::store::HistoryStore,
+    config: &crate::config::NaradConfig,
+    focused_app: Option<&str>,
     screen_terms: &[String],
     title_terms: &[String],
 ) -> ContextBiasingTrie {
@@ -652,6 +654,15 @@ pub fn rebuild_context_trie(
             trie.insert(p, CUSTOM_DICT_BOOST);
         }
     }
+
+    let vocab_phrases: Vec<&str> = config
+        .vocabulary
+        .iter()
+        .flat_map(|r| [r.spoken.as_str(), r.written.as_str()])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let app_prof = focused_app.and_then(|app| config.find_profile(app));
+    trie.populate_context(app_prof, &vocab_phrases, None);
 
     for term in screen_terms {
         let p = term.trim();

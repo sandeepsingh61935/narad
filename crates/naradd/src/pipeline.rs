@@ -1167,35 +1167,25 @@ impl PipelineHandle {
         });
     }
 
-    /// Builds a ContextBiasingTrie populated with vocabulary, app profile, and harvest terms (ADR-0003 / FR-CTX-4).
-    fn build_context_trie(
-        config: &NaradConfig,
+    /// Rebuild unified context trie (store CSI + config vocab/profile + harvest) for the stream pump.
+    fn rebuild_stream_context_trie(
+        &self,
         focused_app: Option<&str>,
         screen_terms: &[String],
         title_terms: &[String],
-    ) -> Arc<crate::asr::ContextBiasingTrie> {
-        let mut trie = crate::asr::ContextBiasingTrie::new();
-        let app_prof = focused_app.and_then(|app| config.find_profile(app));
-        let vocab_phrases: Vec<&str> = config
-            .vocabulary
-            .iter()
-            .flat_map(|r| [r.spoken.as_str(), r.written.as_str()])
-            .filter(|s| !s.is_empty())
-            .collect();
-        trie.populate_context(app_prof, &vocab_phrases, None);
-        for term in screen_terms {
-            let p = term.trim();
-            if !p.is_empty() {
-                trie.insert(p, asr::SCREEN_CONTEXT_BOOST);
-            }
-        }
-        for term in title_terms {
-            let p = term.trim();
-            if !p.is_empty() {
-                trie.insert(p, asr::WINDOW_TITLE_BOOST);
-            }
-        }
-        trie.into_shared()
+    ) -> Option<Arc<crate::asr::ContextBiasingTrie>> {
+        let trie = self
+            .with_store(|store| {
+                Ok(asr::rebuild_context_trie(
+                    store,
+                    &self.inner.config,
+                    focused_app,
+                    screen_terms,
+                    title_terms,
+                ))
+            })
+            .ok()?;
+        Some(Arc::new(trie))
     }
 
     fn create_online_stream(&self) -> Option<crate::asr::OnlineAsrStream> {
@@ -1291,14 +1281,12 @@ impl PipelineHandle {
             let mut last_focused_app = initial_app.clone();
 
             let (screen0, title0) = handle.harvest_terms();
-            let shared_trie = PipelineHandle::build_context_trie(
-                &handle.inner.config,
-                initial_app.as_deref(),
-                &screen0,
-                &title0,
-            );
-            stream.set_context_trie(Arc::clone(&shared_trie));
-            handle.set_online_context_trie(Arc::clone(&shared_trie));
+            if let Some(shared_trie) =
+                handle.rebuild_stream_context_trie(initial_app.as_deref(), &screen0, &title0)
+            {
+                stream.set_context_trie(Arc::clone(&shared_trie));
+                handle.set_online_context_trie(shared_trie);
+            }
             if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
                 ibus.set_terminal(handle.focused_is_terminal());
             }
@@ -1332,14 +1320,12 @@ impl PipelineHandle {
                 if current_app != last_focused_app {
                     last_focused_app = current_app.clone();
                     let (screen, title) = handle.harvest_terms();
-                    let shared = PipelineHandle::build_context_trie(
-                        &handle.inner.config,
-                        current_app.as_deref(),
-                        &screen,
-                        &title,
-                    );
-                    stream.set_context_trie(Arc::clone(&shared));
-                    handle.set_online_context_trie(shared);
+                    if let Some(shared) =
+                        handle.rebuild_stream_context_trie(current_app.as_deref(), &screen, &title)
+                    {
+                        stream.set_context_trie(Arc::clone(&shared));
+                        handle.set_online_context_trie(shared);
+                    }
                     if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
                         ibus.set_terminal(handle.focused_is_terminal());
                     }
@@ -3005,8 +2991,20 @@ pub fn hot_swap_context_trie(
     screen_terms: &[String],
     title_terms: &[String],
 ) -> Result<(), String> {
+    let focused = handle
+        .inner
+        .state
+        .lock()
+        .ok()
+        .and_then(|st| st.focused_app.clone());
     let trie = handle.with_store(|store| {
-        Ok(asr::rebuild_context_trie(store, screen_terms, title_terms))
+        Ok(asr::rebuild_context_trie(
+            store,
+            &handle.inner.config,
+            focused.as_deref(),
+            screen_terms,
+            title_terms,
+        ))
     })?;
     let shared = Arc::new(trie);
     handle.set_online_context_trie(Arc::clone(&shared));

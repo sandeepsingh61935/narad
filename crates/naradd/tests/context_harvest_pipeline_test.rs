@@ -3,8 +3,11 @@
 //! No live AT-SPI required — surrounding + disabled harvest paths are offline.
 
 use narad_core::store::HistoryStore;
-use naradd::asr::{rebuild_context_trie, SCREEN_CONTEXT_BOOST};
-use naradd::config::NaradConfig;
+use naradd::asr::{
+    rebuild_context_trie, AUTO_CORRECTIONS_BOOST, CUSTOM_DICT_BOOST, SCREEN_CONTEXT_BOOST,
+    WINDOW_TITLE_BOOST,
+};
+use naradd::config::{NaradConfig, Replacement};
 use naradd::pipeline::PipelineHandle;
 use tempfile::TempDir;
 
@@ -19,7 +22,8 @@ fn test_pipe(cfg: NaradConfig) -> (TempDir, PipelineHandle) {
 fn screen_terms_land_in_sherpa_hotwords() {
     let dir = TempDir::new().expect("tempdir");
     let store = HistoryStore::open(dir.path().join("t.db")).expect("open");
-    let trie = rebuild_context_trie(&store, &["Bastiat".into()], &[]);
+    let cfg = NaradConfig::default();
+    let trie = rebuild_context_trie(&store, &cfg, None, &["Bastiat".into()], &[]);
     let hw = trie.to_sherpa_hotwords();
     assert!(
         hw.to_uppercase().contains("BASTIAT") || hw.contains("Bastiat"),
@@ -31,6 +35,41 @@ fn screen_terms_land_in_sherpa_hotwords() {
         .find(|(p, _)| p.eq_ignore_ascii_case("Bastiat"))
         .map(|(_, b)| *b);
     assert_eq!(boost, Some(SCREEN_CONTEXT_BOOST));
+}
+
+#[test]
+fn rebuild_includes_auto_correction_and_config_vocab_and_screen() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = HistoryStore::open(dir.path().join("t.db")).expect("open");
+    store
+        .upsert_auto_correction("insake", "avarice")
+        .expect("upsert");
+    let mut cfg = NaradConfig::default();
+    cfg.vocabulary.push(Replacement {
+        spoken: "nar ad".into(),
+        written: "Narad".into(),
+    });
+    let trie = rebuild_context_trie(
+        &store,
+        &cfg,
+        None,
+        &["Bastiat".into()],
+        &["TitleTermXyz".into()],
+    );
+    let phrases = trie.phrases();
+    let boost = |needle: &str| {
+        phrases
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(needle))
+            .map(|(_, b)| *b)
+    };
+    assert_eq!(boost("avarice"), Some(AUTO_CORRECTIONS_BOOST));
+    assert!(
+        boost("Narad") == Some(CUSTOM_DICT_BOOST) || boost("nar ad") == Some(CUSTOM_DICT_BOOST),
+        "expected config vocab in trie, got {phrases:?}"
+    );
+    assert_eq!(boost("Bastiat"), Some(SCREEN_CONTEXT_BOOST));
+    assert_eq!(boost("TitleTermXyz"), Some(WINDOW_TITLE_BOOST));
 }
 
 #[tokio::test]

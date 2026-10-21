@@ -190,12 +190,13 @@ fn trie_rebuild_and_arcswap_are_fast() {
 
     let screen = vec!["kubernetes".to_string(), "transducer".to_string()];
     let title = vec!["naradd".to_string()];
+    let cfg = NaradConfig::default();
 
     // Warm path once (tokens / alloc) then measure.
-    let _ = rebuild_context_trie(&store, &screen, &title);
+    let _ = rebuild_context_trie(&store, &cfg, None, &screen, &title);
 
     let t0 = Instant::now();
-    let trie = rebuild_context_trie(&store, &screen, &title);
+    let trie = rebuild_context_trie(&store, &cfg, None, &screen, &title);
     let rebuild_ns = t0.elapsed().as_nanos();
     // Spec target <2ms; allow generous CI slack (50ms) but still measure.
     assert!(

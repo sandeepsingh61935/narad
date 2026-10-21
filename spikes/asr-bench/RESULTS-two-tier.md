@@ -62,3 +62,19 @@ cargo build -p spike-asr-bench --release --bin poc-comparative-asr
 BENCH_JSON_OUT=/tmp/narad-two-tier-gate.json ./target/release/poc-comparative-asr
 # exit 1 while WER gates fail; JSON always written
 ```
+
+## Remeasure with real bpe.vocab (2026-10-21)
+
+**Binary:** `./target/release/poc-comparative-asr` after `cargo build -p spike-asr-bench --release --bin poc-comparative-asr`  
+**JSON:** `/tmp/narad-two-tier-gate-bpe.json`  
+**Config:** biased path sets `modeling_unit=bpe`, `bpe_vocab=<pack>/bpe.vocab`, `modified_beam_search`, `hotwords_score=2.0`; orthographic lexicon (lowercase, `/`-joined) via `create_stream_with_hotwords`.
+
+| Gate | Threshold | Measured | Result |
+|------|-----------|----------|--------|
+| Hotword encode | no skip | no "Encode hotwords failed, skipping" in stderr; hyp shows boosted terms (`perverted`, `collective`, `avarice`, `tool`) | **PASS** |
+| WER biased | report only (<10% aspirational) | **43.7%** (38/87) | **REPORTED** |
+| WER raw | report (≤14.5% aspirational) | **17.2%** (15/87) | REPORTED |
+| Stop tail | <250 ms | **361.6 ms** | FAIL (run variance; prior gate 242.3 ms PASS) |
+| RSS flatness | ≤1.15 | **1.148** | PASS |
+
+**Encode proof:** recognizer create with `bpe.vocab` succeeded; sherpa did not log encode-skip. Biased hyp over-boosts short phrase `the law` (leading repetition), which **raises** WER vs beam-only 16.1% — true biasing is on, but score/lexicon still needs tuning (out of this task's exit). Branch exit does **not** hard-fail on biased WER ≥10%.

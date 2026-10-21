@@ -18,7 +18,7 @@ use std::time::Instant;
 const GROUND_TRUTH: &str = "The law perverted! The law—and, in its wake, all the collective forces of the nation—the law, I say, not only diverted from its proper direction, but made to pursue one entirely contrary! The law become the tool of every kind of avarice, instead of being its check! The law guilty of that very iniquity which it was its mission to punish! Truly, this is a serious fact, if it exists, and one to which I feel bound to call the attention of my fellow citizens.";
 
 /// Context lexicon simulating AT-SPI / screen scrape of Bastiat passage (ADR-0011).
-/// Slash-separated phrases; encoded to TDT SentencePiece pieces before Sherpa.
+/// Orthographic phrases; sherpa encodes via `bpe.vocab` when modeling_unit=bpe.
 const HOTWORD_PHRASES: &[&str] = &[
     "THE LAW",
     "PERVERTED",
@@ -71,58 +71,6 @@ struct GateSummary {
     gate_wer_biased_ok: bool,
     gate_rss_ok: bool,
     all_gates_ok: bool,
-}
-
-/// Load token pieces from sherpa `tokens.txt` (`piece id` per line).
-fn load_token_pieces(tokens_path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(tokens_path)
-        .with_context(|| format!("read tokens {}", tokens_path.display()))?;
-    let mut pieces = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.rsplitn(2, ' ');
-        let _id = parts.next();
-        if let Some(piece) = parts.next() {
-            pieces.push(piece.to_string());
-        }
-    }
-    pieces.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    Ok(pieces)
-}
-
-/// Greedy longest-match SentencePiece encode of a lowercase phrase (`▁word…`).
-fn encode_phrase_bpe(phrase: &str, pieces: &[String]) -> Option<String> {
-    let s: String = phrase
-        .split_whitespace()
-        .map(|w| format!("▁{}", w.to_lowercase()))
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        let mut matched = None;
-        for p in pieces {
-            let pb = p.as_bytes();
-            if i + pb.len() <= bytes.len() && &bytes[i..i + pb.len()] == pb {
-                matched = Some(p.as_str());
-                break;
-            }
-        }
-        let p = matched?;
-        out.push(p.to_string());
-        i += p.len();
-    }
-    Some(out.join(" "))
-}
-
-fn encode_hotwords(phrases: &[&str], tokens_path: &Path) -> Result<String> {
-    let pieces = load_token_pieces(tokens_path)?;
-    let mut encoded = Vec::new();
-    for ph in phrases {
-        let e = encode_phrase_bpe(ph, &pieces)
-            .ok_or_else(|| anyhow!("BPE encode failed for hotword phrase: {ph}"))?;
-        encoded.push(e);
-    }
-    Ok(encoded.join("/"))
 }
 
 fn get_rss_mb() -> f64 {
@@ -311,17 +259,19 @@ fn make_tdt_recognizer(tdt_dir: &Path, biased: bool) -> Result<OfflineRecognizer
     config.model_config.provider = Some("cpu".into());
     config.model_config.model_type = Some("nemo_transducer".into());
     config.model_config.tokens = Some(tdt_dir.join("tokens.txt").display().to_string());
-    // Hotwords are pre-tokenized to tokens.txt pieces (▁… units). Do not set
-    // modeling_unit=bpe without a SentencePiece bpe_vocab file (create fails).
     config.model_config.transducer = OfflineTransducerModelConfig {
         encoder: Some(tdt_dir.join("encoder.int8.onnx").display().to_string()),
         decoder: Some(tdt_dir.join("decoder.int8.onnx").display().to_string()),
         joiner: Some(tdt_dir.join("joiner.int8.onnx").display().to_string()),
     };
     if biased {
+        let vocab = tdt_dir.join("bpe.vocab");
+        assert!(vocab.is_file(), "missing bpe.vocab — run Task A1");
+        config.model_config.modeling_unit = Some("bpe".into());
+        config.model_config.bpe_vocab = Some(vocab.display().to_string());
         config.decoding_method = Some("modified_beam_search".into());
         config.max_active_paths = 4;
-        config.hotwords_score = 2.5;
+        config.hotwords_score = 2.0;
     }
     OfflineRecognizer::create(&config).context("create TDT OfflineRecognizer")
 }
@@ -541,9 +491,14 @@ fn main() -> Result<()> {
     println!("--------------------------------------------------------------------------------");
     println!("[C] Biased Tier-2 — TDT modified_beam_search + BPE hotwords");
     println!("--------------------------------------------------------------------------------");
-    let hotwords = encode_hotwords(HOTWORD_PHRASES, &tdt_dir.join("tokens.txt"))?;
+    // Orthographic lexicon; sherpa encodes with bpe.vocab (must not log encode-skip).
+    let hotwords = HOTWORD_PHRASES
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("/");
     println!("  Phrases : {}", HOTWORD_PHRASES.join(" / "));
-    println!("  Encoded : {hotwords}");
+    println!("  Hotwords: {hotwords}");
     let tdt_biased = make_tdt_recognizer(&tdt_dir, true)?;
     let (biased_text, biased_ms) =
         decode_offline(&tdt_biased, samples, sample_rate, Some(&hotwords));

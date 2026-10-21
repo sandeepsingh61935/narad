@@ -1176,18 +1176,26 @@ impl PipelineHandle {
         screen_terms: &[String],
         title_terms: &[String],
     ) -> Option<Arc<crate::asr::ContextBiasingTrie>> {
-        let trie = self
-            .with_store(|store| {
-                Ok(asr::rebuild_context_trie(
-                    store,
+        match self.with_store(|store| {
+            Ok(asr::rebuild_context_trie(
+                store,
+                &self.inner.config,
+                focused_app,
+                screen_terms,
+                title_terms,
+            ))
+        }) {
+            Ok(trie) => Some(Arc::new(trie)),
+            Err(err) => {
+                warn!(error = %err, "store lock failed; falling back to config/harvest trie");
+                Some(Arc::new(asr::rebuild_context_trie_without_store(
                     &self.inner.config,
                     focused_app,
                     screen_terms,
                     title_terms,
-                ))
-            })
-            .ok()?;
-        Some(Arc::new(trie))
+                )))
+            }
+        }
     }
 
     fn create_online_stream(&self) -> Option<crate::asr::OnlineAsrStream> {
@@ -3009,7 +3017,7 @@ pub fn hot_swap_context_trie(
         .lock()
         .ok()
         .and_then(|st| st.focused_app.clone());
-    let trie = handle.with_store(|store| {
+    let trie = match handle.with_store(|store| {
         Ok(asr::rebuild_context_trie(
             store,
             &handle.inner.config,
@@ -3017,7 +3025,18 @@ pub fn hot_swap_context_trie(
             screen_terms,
             title_terms,
         ))
-    })?;
+    }) {
+        Ok(trie) => trie,
+        Err(err) => {
+            warn!(error = %err, "store lock failed; falling back to config/harvest trie");
+            asr::rebuild_context_trie_without_store(
+                &handle.inner.config,
+                focused.as_deref(),
+                screen_terms,
+                title_terms,
+            )
+        }
+    };
     let shared = Arc::new(trie);
     handle.set_online_context_trie(Arc::clone(&shared));
     Ok(())

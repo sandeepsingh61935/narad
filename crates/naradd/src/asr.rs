@@ -625,6 +625,41 @@ impl ContextBiasingTrie {
     }
 }
 
+/// Config vocabulary + app profile + screen/title only (no store CSI / dictionary).
+pub fn rebuild_context_trie_without_store(
+    config: &crate::config::NaradConfig,
+    focused_app: Option<&str>,
+    screen_terms: &[String],
+    title_terms: &[String],
+) -> ContextBiasingTrie {
+    let mut trie = ContextBiasingTrie::new();
+
+    let vocab_phrases: Vec<&str> = config
+        .vocabulary
+        .iter()
+        .flat_map(|r| [r.spoken.as_str(), r.written.as_str()])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let app_prof = focused_app.and_then(|app| config.find_profile(app));
+    trie.populate_context(app_prof, &vocab_phrases, None);
+
+    for term in screen_terms {
+        let p = term.trim();
+        if !p.is_empty() {
+            trie.insert(p, SCREEN_CONTEXT_BOOST);
+        }
+    }
+
+    for term in title_terms {
+        let p = term.trim();
+        if !p.is_empty() {
+            trie.insert(p, WINDOW_TITLE_BOOST);
+        }
+    }
+
+    trie
+}
+
 /// Rebuild joiner trie from store + config vocab/profile + screen/title (Pillar 2, FR-VOC-3 / FR-CTX-4).
 ///
 /// Insert order / boosts: auto_corrections +3.0, store dict + config vocabulary +2.5,
@@ -655,29 +690,12 @@ pub fn rebuild_context_trie(
         }
     }
 
-    let vocab_phrases: Vec<&str> = config
-        .vocabulary
-        .iter()
-        .flat_map(|r| [r.spoken.as_str(), r.written.as_str()])
-        .filter(|s| !s.is_empty())
-        .collect();
-    let app_prof = focused_app.and_then(|app| config.find_profile(app));
-    trie.populate_context(app_prof, &vocab_phrases, None);
-
-    for term in screen_terms {
-        let p = term.trim();
-        if !p.is_empty() {
-            trie.insert(p, SCREEN_CONTEXT_BOOST);
-        }
+    // Config vocab / profile / harvest layers (shared with store-free fallback).
+    let without =
+        rebuild_context_trie_without_store(config, focused_app, screen_terms, title_terms);
+    for (phrase, boost) in without.phrases() {
+        trie.insert(phrase, *boost);
     }
-
-    for term in title_terms {
-        let p = term.trim();
-        if !p.is_empty() {
-            trie.insert(p, WINDOW_TITLE_BOOST);
-        }
-    }
-
     trie
 }
 
@@ -2610,5 +2628,32 @@ mod tests {
         let engine = TwoTierAsrEngine::try_load().expect("both tier models present");
         let pcm = vec![0.0f32; 16_000];
         let _ = engine.transcribe_clause(&pcm).expect("tier2 decode");
+    }
+
+    #[test]
+    fn rebuild_without_store_has_vocab_screen_title_not_auto_correction() {
+        let mut cfg = crate::config::NaradConfig::default();
+        cfg.vocabulary.push(crate::config::Replacement {
+            spoken: "nar ad".into(),
+            written: "Narad".into(),
+        });
+        // Even if a store has auto-corrections, without_store must ignore store — so don't pass store.
+        let trie = rebuild_context_trie_without_store(
+            &cfg,
+            None,
+            &["Bastiat".into()],
+            &["TitleTermXyz".into()],
+        );
+        let phrases = trie.phrases();
+        assert!(phrases.iter().any(|(p, _)| p == "Narad" || p == "nar ad"));
+        assert!(phrases
+            .iter()
+            .any(|(p, b)| p == "Bastiat" && *b == SCREEN_CONTEXT_BOOST));
+        assert!(phrases
+            .iter()
+            .any(|(p, b)| p == "TitleTermXyz" && *b == WINDOW_TITLE_BOOST));
+        assert!(!phrases
+            .iter()
+            .any(|(p, _)| p.eq_ignore_ascii_case("perverted")));
     }
 }

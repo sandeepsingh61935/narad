@@ -21,6 +21,9 @@ pub struct DashboardConfig {
     /// Per-app dictation profiles (FR-CTX-2).
     #[serde(default)]
     pub profiles: Vec<AppProfile>,
+    /// On-screen / project-folder harvest for ASR bias (FR-CTX-3/4).
+    #[serde(default)]
+    pub context: ContextConfig,
 }
 
 impl Default for DashboardConfig {
@@ -34,6 +37,24 @@ impl Default for DashboardConfig {
             replacements: Vec::new(),
             vocabulary: Vec::new(),
             profiles: Vec::new(),
+            context: ContextConfig::default(),
+        }
+    }
+}
+
+/// AT-SPI / IDE / surrounding-token harvest (FR-CTX-3/4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    pub harvest_enabled: bool,
+    pub project_dirs: Vec<String>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            harvest_enabled: true,
+            project_dirs: Vec::new(),
         }
     }
 }
@@ -458,5 +479,29 @@ wake_word_phrase = "start recording"
         let again: DashboardConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again.activation.wake_word_enabled, true);
         assert_eq!(again.activation.wake_word_phrase, "start recording");
+    }
+
+    #[test]
+    fn context_config_defaults_and_round_trips() {
+        let cfg = DashboardConfig::default();
+        assert!(cfg.context.harvest_enabled);
+        assert!(cfg.context.project_dirs.is_empty());
+
+        let raw = r#"
+[general]
+active_mode = "plain"
+[context]
+harvest_enabled = false
+project_dirs = ["/home/u/proj"]
+"#;
+        let loaded: DashboardConfig = toml::from_str(raw).expect("parse");
+        assert!(!loaded.context.harvest_enabled);
+        assert_eq!(
+            loaded.context.project_dirs,
+            vec!["/home/u/proj".to_string()]
+        );
+        let text = toml::to_string_pretty(&loaded).expect("serialize");
+        let again: DashboardConfig = toml::from_str(&text).expect("reparse");
+        assert_eq!(again.context, loaded.context);
     }
 }

@@ -21,6 +21,9 @@ pub struct NaradConfig {
     /// Per-app dictation profiles (FR-CTX-2).
     #[serde(default)]
     pub profiles: Vec<AppProfile>,
+    /// On-screen / project-folder harvest for ASR bias (FR-CTX-3/4).
+    #[serde(default)]
+    pub context: ContextConfig,
 }
 
 impl NaradConfig {
@@ -55,6 +58,26 @@ impl Default for NaradConfig {
             replacements: Vec::new(),
             vocabulary: Vec::new(),
             profiles: Vec::new(),
+            context: ContextConfig::default(),
+        }
+    }
+}
+
+/// AT-SPI / IDE / surrounding-token harvest (FR-CTX-3/4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Master switch for harvest when dictation starts.
+    pub harvest_enabled: bool,
+    /// Absolute directories scanned for identifiers when harvest runs.
+    pub project_dirs: Vec<String>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            harvest_enabled: true,
+            project_dirs: Vec::new(),
         }
     }
 }
@@ -313,6 +336,8 @@ mod tests {
         assert!(cfg.replacements.is_empty());
         assert!(cfg.vocabulary.is_empty());
         assert!(cfg.profiles.is_empty());
+        assert!(cfg.context.harvest_enabled);
+        assert!(cfg.context.project_dirs.is_empty());
     }
 
     #[test]
@@ -621,6 +646,27 @@ wake_word_phrase = "hey assistant"
             again.activation.wake_word_phrase,
             loaded.activation.wake_word_phrase
         );
+    }
+
+    #[test]
+    fn context_config_defaults_and_round_trips() {
+        let raw = r#"
+        [general]
+        active_mode = "plain"
+        [context]
+        harvest_enabled = false
+        project_dirs = ["/home/u/proj"]
+    "#;
+        let cfg: NaradConfig = toml::from_str(raw).unwrap();
+        assert!(!cfg.context.harvest_enabled);
+        assert_eq!(cfg.context.project_dirs, vec!["/home/u/proj".to_string()]);
+
+        let defaults = NaradConfig::default();
+        assert!(defaults.context.harvest_enabled);
+        assert!(defaults.context.project_dirs.is_empty());
+        let text = toml::to_string_pretty(&defaults).expect("serialize");
+        let again: NaradConfig = toml::from_str(&text).expect("parse");
+        assert_eq!(again.context, defaults.context);
     }
 }
 

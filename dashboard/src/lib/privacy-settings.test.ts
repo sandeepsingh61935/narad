@@ -8,6 +8,8 @@ import {
   isDeleteAllConfirmed,
   parseRetentionDays,
   validatePrivacyDraft,
+  validateProjectDirs,
+  PROJECT_DIR_ERROR,
   RETENTION_ERROR,
 } from "./privacy-settings.ts";
 
@@ -65,6 +67,30 @@ test("isDeleteAllConfirmed requires exact trimmed phrase", () => {
   assert.equal(isDeleteAllConfirmed("delete all"), false);
   assert.equal(isDeleteAllConfirmed("Delete all history"), false);
   assert.equal(isDeleteAllConfirmed(""), false);
+});
+
+test("rejects relative project dir", () => {
+  const result = validateProjectDirs(["relative/path"]);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.error, PROJECT_DIR_ERROR);
+  }
+});
+
+test("accepts absolute dirs", () => {
+  const result = validateProjectDirs(["/home/u/src"]);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.project_dirs, ["/home/u/src"]);
+  }
+});
+
+test("validateProjectDirs trims, drops empties, and dedupes", () => {
+  const result = validateProjectDirs(["  /a  ", "", "/b", "/a"]);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.project_dirs, ["/a", "/b"]);
+  }
 });
 
 test("privacy page includes switches, delete_all_history, and honest copy", () => {

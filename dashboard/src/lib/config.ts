@@ -50,6 +50,11 @@ export type DashboardConfig = {
   vocabulary: Replacement[];
   /** Per-app dictation profiles (FR-CTX-2). */
   profiles: AppProfile[];
+  /** On-screen / project-folder harvest for ASR bias (FR-CTX-3/4). */
+  context: {
+    harvest_enabled: boolean;
+    project_dirs: string[];
+  };
 };
 
 export const ACTIVE_MODES = ["plain", "email", "bullet", "code"] as const;
@@ -89,5 +94,9 @@ export function defaultConfig(): DashboardConfig {
     replacements: [],
     vocabulary: [],
     profiles: [],
+    context: {
+      harvest_enabled: true,
+      project_dirs: [],
+    },
   };
 }

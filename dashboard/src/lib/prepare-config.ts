@@ -112,6 +112,14 @@ export function prepareConfigForSave(config: ConfigDraft): PreparedConfig {
       replacements: cleanPhrases(config.replacements),
       vocabulary: cleanPhrases(config.vocabulary),
       profiles: cleanProfiles(config.profiles),
+      context: {
+        harvest_enabled: config.context?.harvest_enabled !== false,
+        project_dirs: Array.isArray(config.context?.project_dirs)
+          ? config.context.project_dirs
+              .map((d) => (typeof d === "string" ? d.trim() : ""))
+              .filter((d) => d.startsWith("/"))
+          : [],
+      },
     },
   };
 }

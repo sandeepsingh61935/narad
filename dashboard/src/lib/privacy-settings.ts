@@ -57,3 +57,33 @@ export function validatePrivacyDraft(draft: {
 export function isDeleteAllConfirmed(phrase: string): boolean {
   return deleteAllConfirmed(phrase);
 }
+
+export const PROJECT_DIR_ERROR =
+  "Project folders must be absolute paths (start with /).";
+
+export type ValidatedProjectDirs =
+  | { ok: true; project_dirs: string[] }
+  | { ok: false; error: string };
+
+/** Absolute Unix paths only; trims, drops empties, dedupes case-sensitively. */
+export function validateProjectDirs(dirs: unknown): ValidatedProjectDirs {
+  if (!Array.isArray(dirs)) {
+    return { ok: false, error: PROJECT_DIR_ERROR };
+  }
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of dirs) {
+    if (typeof raw !== "string") {
+      return { ok: false, error: PROJECT_DIR_ERROR };
+    }
+    const path = raw.trim();
+    if (path.length === 0) continue;
+    if (!path.startsWith("/")) {
+      return { ok: false, error: PROJECT_DIR_ERROR };
+    }
+    if (seen.has(path)) continue;
+    seen.add(path);
+    cleaned.push(path);
+  }
+  return { ok: true, project_dirs: cleaned };
+}

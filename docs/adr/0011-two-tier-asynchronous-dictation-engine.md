@@ -1,7 +1,8 @@
 # ADR-0011: Two-Tier Asynchronous Dictation Engine with Clausal ASR Commit and Screen Context Harvesting
 
-- **Status:** Accepted (2026-10-20)
+- **Status:** Accepted (2026-10-20); empirical DRIFT recorded 2026-10-20 (see Consequences)
 - **Supersedes:** Decision #1 (`parakeet-ctc-110m-int8` default) in `docs/REQUIREMENTS.md`
+- **Evidence:** `spikes/asr-bench/RESULTS-two-tier.md` (`87.wav` gate)
 
 ## Context
 
@@ -21,7 +22,7 @@ Adopt the **Two-Tier Asynchronous Dictation Engine** combining Apple Siri-style 
 2. **Tier 2 (Clausal Concurrent Commit via Parakeet TDT 0.6B v2 INT8):**
    - While speech is ongoing, real-time energy decay and prosodic pauses ($\ge 350\text{ ms}$) trigger asynchronous clausal audio slicing.
    - Each completed clause is immediately dispatched to an in-memory pool running `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` on background worker threads.
-   - Clauses are finalized and committed sequentially during natural breathing pauses. When the user stops speaking, only the trailing clause remainder (<1.5s audio) requires decoding, collapsing the post-speech wait time from 7,625 ms to **193 ms**.
+   - Clauses are finalized and committed sequentially during natural breathing pauses. When the user stops speaking, only the trailing clause remainder (<1.5s audio) requires decoding, collapsing the post-speech wait time from 7,625 ms to **~200–250 ms** (aspirational spike figure was 193 ms; measured stop-tail decode on `87.wav` is **242.3 ms** — see Consequences / DRIFT).
 3. **Local Screen Context Harvesting (Wispr Flow Parity):**
    - A background thread polls active window accessibility trees via AT-SPI2 (`org.a11y.Bus`) and Wayland protocols to extract domain vocabulary and uncommitted editor text (`findAxContextWordsNotInDictionary`).
    - Discovered tokens are compiled into dynamic prefix tries and passed directly into `OnlineRecognizer::create_stream_with_hotwords` and TDT Joiner biasing without mutating base model weights.
@@ -38,12 +39,13 @@ Adopt the **Two-Tier Asynchronous Dictation Engine** combining Apple Siri-style 
 1. **Retain Parakeet CTC 110M Batching (Status Quo):** Rejected. Unacceptable 35.6% WER on real speech, zero punctuation, and complete lack of language modeling.
 2. **Pure Streaming Zipformer 68M:** Rejected. While latency is 0.41ms, WER is 66.7% on literary or complex speech without a secondary clausal decoder.
 3. **Pure Offline Whisper Small.en / Medium:** Rejected. CPU decode of 50s audio takes 21.1 seconds (0.428x RTF), violating real-time interactive dictation latency.
-4. **Pure Offline Parakeet TDT 0.6B Batch on Stop:** Rejected. Achieves 13.8% WER but forces a 7.6-second blocking pause upon finishing speech.
-5. **Two-Tier Asynchronous Engine with Clausal Decoupling:** **Selected.** Delivers 13.8% WER (>90% accuracy), sub-10ms visual pre-edit, and <200ms post-stop insertion.
+4. **Pure Offline Parakeet TDT 0.6B Batch on Stop:** Rejected. Early spike claimed ~13.8% WER but forces a 7.6-second blocking pause upon finishing speech. Post-merge `87.wav` full-buffer TDT measures **17.2%** WER (see DRIFT).
+5. **Two-Tier Asynchronous Engine with Clausal Decoupling:** **Selected.** Target profile: TDT-class accuracy, sub-10ms visual pre-edit, and <250ms post-stop insertion (aspirational spike claimed 13.8% WER / <200ms; measured values below).
 
 ## Consequences
 
-- **Latency:** Instant pre-edit visual feedback (<10ms); post-speech insertion time drops to <200ms regardless of utterance length.
-- **Accuracy:** WER drops from 35.6% to 13.8% (and <10% with active context hotwords), with full capitalization, clausal punctuation, and technical vocabulary support.
-- **Resource Footprint:** Resident memory increases to ~1.8GB RSS (both models resident in RAM). CPU usage during active speech occupies 2-4 cores briefly during clausal pauses, returning to near-zero when idle. Modern desktop headroom easily accommodates this budget.
+- **Latency:** Instant pre-edit visual feedback (<10ms chunk path). Post-speech insertion uses a ≤1.5s trailing-clause decode; measured stop-tail on `87.wav` is **242.3 ms** (PASS vs <250 ms gate; aspirational <200 ms / 193 ms figure not met on this host).
+- **Accuracy (DRIFT vs early spike):** Full-buffer Tier-2 TDT on `87.wav` measures **17.2%** WER raw (15/87) and **16.1%** with beam-only “biased” path (14/87). Early Decision prose citing **13.8%** WER and **<10%** with hotwords is **not** reproduced on this hardware/models. The stock NeMo TDT v2-int8 pack ships no `bpe.model`, so true hotword/`bpe_vocab` biasing is not exercisable yet (Encode hotwords skipped). Human waived the WER acceptance gates for local merge; stop-latency and RSS-flatness gates passed. Source: `spikes/asr-bench/RESULTS-two-tier.md`.
+- **Resource Footprint:** Dual-model RSS is higher than the early ~1.8GB estimate; gate run saw ~2.3–2.7GB with RSS ratio 1.144 (PASS ≤1.15). CPU usage during active speech occupies 2–4 cores briefly during clausal pauses, returning to near-zero when idle.
 - **UI Decoupling:** GNOME HUD is reduced to a clean, non-intrusive 16-band audio visualizer, eliminating UI lag and cursor contention.
+- **Follow-ups (out of scope for this ADR amend):** ship TDT `bpe.model` / real hotwords; FR-CTX-4 AT-SPI harvest into the biasing trie; optional re-open of WER gate when biasing is real.

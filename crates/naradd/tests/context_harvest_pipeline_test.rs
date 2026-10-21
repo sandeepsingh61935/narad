@@ -10,12 +10,48 @@ use naradd::asr::{
 use naradd::config::{NaradConfig, Replacement};
 use naradd::pipeline::PipelineHandle;
 use tempfile::TempDir;
+use tokio::sync::{Mutex, MutexGuard};
+
+/// Serialize tests that mutate `XDG_CONFIG_HOME` (process-global).
+static XDG_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 fn test_pipe(cfg: NaradConfig) -> (TempDir, PipelineHandle) {
     let dir = TempDir::new().expect("tempdir");
     let store = HistoryStore::open(dir.path().join("t.db")).expect("open");
     let pipe = PipelineHandle::new(cfg, store, None, dir.path().join("audio"));
     (dir, pipe)
+}
+
+/// Restores `XDG_CONFIG_HOME` when dropped so sibling tests keep a clean env.
+struct XdgConfigHomeGuard {
+    prev: Option<std::ffi::OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl XdgConfigHomeGuard {
+    async fn lock_and_set(path: &std::path::Path) -> Self {
+        let lock = XDG_TEST_LOCK.lock().await;
+        let prev = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", path);
+        Self { prev, _lock: lock }
+    }
+
+    /// Empty `narad/` under a temp XDG so `resolve_config_path` finds no file → in-memory wins.
+    async fn isolate_memory_config() -> (tempfile::TempDir, Self) {
+        let xdg = tempfile::tempdir().expect("xdg temp");
+        std::fs::create_dir_all(xdg.path().join("narad")).expect("narad dir");
+        let guard = Self::lock_and_set(xdg.path()).await;
+        (xdg, guard)
+    }
+}
+
+impl Drop for XdgConfigHomeGuard {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
 }
 
 #[test]
@@ -74,6 +110,7 @@ fn rebuild_includes_auto_correction_and_config_vocab_and_screen() {
 
 #[tokio::test]
 async fn dictate_harvest_pulls_surrounding_into_screen_terms() {
+    let (_xdg, _xdg_guard) = XdgConfigHomeGuard::isolate_memory_config().await;
     let mut cfg = NaradConfig::default();
     cfg.context.harvest_enabled = true;
     cfg.context.project_dirs.clear();
@@ -93,6 +130,7 @@ async fn dictate_harvest_pulls_surrounding_into_screen_terms() {
 
 #[tokio::test]
 async fn harvest_disabled_clears_screen_terms() {
+    let (_xdg, _xdg_guard) = XdgConfigHomeGuard::isolate_memory_config().await;
     let mut cfg = NaradConfig::default();
     cfg.context.harvest_enabled = false;
     let (_dir, pipe) = test_pipe(cfg);
@@ -101,6 +139,35 @@ async fn harvest_disabled_clears_screen_terms() {
     let (screen, title) = pipe.harvest_terms();
     assert!(screen.is_empty(), "disabled harvest must not inject terms: {screen:?}");
     assert!(title.is_empty());
+}
+
+#[tokio::test]
+async fn harvest_respects_disk_harvest_enabled_without_rebuild() {
+    let xdg = tempfile::tempdir().unwrap();
+    let cfg_dir = xdg.path().join("narad");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "\n[context]\nharvest_enabled = false\nproject_dirs = []\n",
+    )
+    .unwrap();
+    let _xdg_guard = XdgConfigHomeGuard::lock_and_set(xdg.path()).await;
+
+    let mut mem = NaradConfig::default();
+    mem.context.harvest_enabled = true; // in-memory still ON
+    mem.context.project_dirs.clear();
+    mem.vocabulary.clear();
+    let (_dir, pipe) = test_pipe(mem);
+    // Surrounding must be present so in-memory=true would harvest; disk=false must win.
+    pipe.set_ibus_surrounding_text("Hello Bastiat now", 17, 17);
+    pipe.apply_dictate_harvest().await;
+    let (screen, title) = pipe.harvest_terms();
+    assert!(
+        screen.is_empty(),
+        "disk harvest_enabled=false must win: {screen:?}"
+    );
+    assert!(title.is_empty(), "title empty when harvest disabled: {title:?}");
 }
 
 #[test]

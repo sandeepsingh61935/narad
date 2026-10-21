@@ -1013,6 +1013,8 @@ impl PipelineHandle {
     ///
     /// Soft-fails (empty terms) when harvest is disabled or AT-SPI is absent. Public so
     /// integration tests can exercise the seam without starting audio capture.
+    /// Context harvest toggle/dirs prefer on-disk `config.toml` (live Privacy) over the
+    /// in-memory snapshot taken at daemon start.
     pub async fn apply_dictate_harvest(&self) {
         let surrounding = self
             .inner
@@ -1031,8 +1033,8 @@ impl PipelineHandle {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let snap =
-            context::harvest_on_dictate(&self.inner.config.context, &dict_set, &surrounding).await;
+        let ctx = effective_context_config(&self.inner.config);
+        let snap = context::harvest_on_dictate(&ctx, &dict_set, &surrounding).await;
 
         // Union already capped in harvest_on_dictate (≤ HARVEST_MAX_TOKENS).
         let screen = snap.screen_terms;
@@ -2983,6 +2985,16 @@ pub fn accept_dwell_utterance(
     audio::save_voice_profile(profile_path, &updated).map_err(|e| e.to_string())?;
     obs.mark_accepted();
     Ok(())
+}
+
+/// Context section for the next harvest: prefer on-disk config.toml, else in-memory.
+fn effective_context_config(in_memory: &NaradConfig) -> crate::config::ContextConfig {
+    match crate::config::resolve_config_path() {
+        Some(path) if path.is_file() => crate::config::load(&path)
+            .map(|c| c.context)
+            .unwrap_or_else(|_| in_memory.context.clone()),
+        _ => in_memory.context.clone(),
+    }
 }
 
 /// Hot-swap rebuilt trie into the two-tier engine when present (Pillar 2).

@@ -283,6 +283,11 @@ pub const COMMON_UI_LABELS: &[&str] = &[
     "profile", "login", "logout", "password", "email", "status", "loading",
     "visual", "studio", "code", "chrome", "firefox", "terminal", "documents",
     "downloads", "desktop", "bookmarks", "history", "favorites",
+    // Narad HUD / shell chrome — short unigrams loop the beam when used as hotwords
+    // (see spikes/asr-bench/RESULTS-two-tier.md score-2.0 loop; Cases HUD/mic/Desk).
+    "hud", "mic", "microphone", "micro", "desk", "browser", "privacy", "narad",
+    "listening", "recording", "dictate", "dictation", "volume", "level", "waveform",
+    "idle", "processing", "inserted", "cancelled", "dashboard", "stats", "models",
 ];
 
 /// True if `token` is a functional stopword or common UI chrome label.
@@ -522,6 +527,30 @@ mod tests {
             &dict,
         );
         assert_eq!(out, vec!["Bastiat".to_string(), "parakeetCtx".to_string()]);
+    }
+
+    #[test]
+    fn filter_drops_narad_hud_chrome_that_looped_beam() {
+        let dict = HashSet::new();
+        let out = filter_harvest_tokens(
+            [
+                "HUD".into(),
+                "mic".into(),
+                "Desk".into(),
+                "microphone".into(),
+                "Privacy".into(),
+                "browser".into(),
+                "Bastiat".into(),
+            ],
+            &dict,
+        );
+        assert_eq!(out, vec!["Bastiat".to_string()]);
+        for chrome in ["HUD", "mic", "Desk", "microphone", "Privacy", "browser"] {
+            assert!(
+                is_baseline_excluded(chrome),
+                "{chrome} must be baseline-excluded"
+            );
+        }
     }
 
     #[test]

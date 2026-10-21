@@ -188,7 +188,9 @@ impl AsrEngine {
                 if config.model_config.bpe_vocab.is_some() {
                     config.decoding_method = Some("modified_beam_search".into());
                     config.max_active_paths = 4;
-                    config.hotwords_score = 2.5;
+                    // 1.5 matches biased gate; 2.0+ with common unigrams loops the beam
+                    // (RESULTS-two-tier.md: score 2.0 → 43.7% WER).
+                    config.hotwords_score = 1.5;
                 }
             }
             AsrArchitecture::Moonshine => {
@@ -1475,13 +1477,16 @@ pub fn apply_online_bpe_vocab(config: &mut OnlineRecognizerConfig, model_dir: &P
 
 /// When `bpe.vocab` is wired, switch online decode to beam search so
 /// `create_stream_with_hotwords` is safe (mirrors offline Tier-2 at load).
+///
+/// Score **1.5** — empirical biased gate on `87.wav`; 2.0+ with short UI
+/// unigrams (HUD/mic/Desk) loops the beam into repetitions.
 pub fn enable_online_beam_hotwords(config: &mut OnlineRecognizerConfig) {
     if config.model_config.bpe_vocab.is_none() {
         return;
     }
     config.decoding_method = Some("modified_beam_search".into());
     config.max_active_paths = 4;
-    config.hotwords_score = 2.5;
+    config.hotwords_score = 1.5;
 }
 
 fn online_hotwords_ready(config: &OnlineRecognizerConfig) -> bool {
@@ -2529,7 +2534,7 @@ mod tests {
             Some("modified_beam_search")
         );
         assert_eq!(with_vocab.max_active_paths, 4);
-        assert!((with_vocab.hotwords_score - 2.5).abs() < f32::EPSILON);
+        assert!((with_vocab.hotwords_score - 1.5).abs() < f32::EPSILON);
         assert!(online_hotwords_ready(&with_vocab));
     }
 

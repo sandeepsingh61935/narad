@@ -4,6 +4,7 @@ pub mod asr;
 pub mod audio;
 pub mod cleanup;
 pub mod config;
+pub mod context;
 pub mod denoise;
 pub mod hardware;
 pub mod history_days;

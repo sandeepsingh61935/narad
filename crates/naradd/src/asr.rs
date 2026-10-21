@@ -1245,6 +1245,9 @@ pub struct OnlineAsrEngine {
     #[allow(dead_code)]
     pub model_dir: PathBuf,
     pub context_trie: Option<Arc<ContextBiasingTrie>>,
+    /// True when pack has `bpe.vocab` and decoder is `modified_beam_search`.
+    /// Sherpa aborts if `create_stream_with_hotwords` is used under greedy_search.
+    pub hotwords_ready: bool,
 }
 
 fn validate_model_file(p: &Path) -> Result<()> {
@@ -1310,6 +1313,7 @@ impl OnlineAsrEngine {
                     joiner: Some(joiner.display().to_string()),
                 };
                 apply_online_bpe_vocab(&mut config, &model_dir);
+                enable_online_beam_hotwords(&mut config);
             }
             AsrArchitecture::Ctc => {
                 if model_id.contains("parakeet") {
@@ -1325,6 +1329,7 @@ impl OnlineAsrEngine {
                     model: Some(onnx.display().to_string()),
                 };
                 apply_online_bpe_vocab(&mut config, &model_dir);
+                enable_online_beam_hotwords(&mut config);
             }
             _ => {
                 bail!(
@@ -1333,6 +1338,8 @@ impl OnlineAsrEngine {
                 );
             }
         }
+
+        let hotwords_ready = online_hotwords_ready(&config);
 
         let recognizer = OnlineRecognizer::create(&config)
             .ok_or_else(|| anyhow!("OnlineRecognizer::create failed for {model_id}"))?;
@@ -1349,12 +1356,18 @@ impl OnlineAsrEngine {
             }
         }
 
-        info!(model_id, "streaming online ASR model warm");
+        info!(
+            model_id,
+            hotwords_ready,
+            decoding = ?config.decoding_method,
+            "streaming online ASR model warm"
+        );
         Ok(Self {
             recognizer,
             model_id: model_id.to_string(),
             model_dir,
             context_trie,
+            hotwords_ready,
         })
     }
 
@@ -1362,7 +1375,7 @@ impl OnlineAsrEngine {
     pub fn create_stream(&self) -> Result<OnlineAsrStream> {
         let stream = if let Some(trie) = &self.context_trie {
             let hotwords = trie.to_sherpa_hotwords();
-            if !hotwords.is_empty() {
+            if !hotwords.is_empty() && self.hotwords_ready {
                 self.recognizer.create_stream_with_hotwords(&hotwords)
             } else {
                 self.recognizer.create_stream()
@@ -1381,7 +1394,7 @@ impl OnlineAsrEngine {
     #[allow(dead_code)]
     pub fn create_stream_with_trie(&self, trie: Arc<ContextBiasingTrie>) -> Result<OnlineAsrStream> {
         let hotwords = trie.to_sherpa_hotwords();
-        let stream = if !hotwords.is_empty() {
+        let stream = if !hotwords.is_empty() && self.hotwords_ready {
             self.recognizer.create_stream_with_hotwords(&hotwords)
         } else {
             self.recognizer.create_stream()
@@ -1449,12 +1462,31 @@ pub fn try_load_online(model_id: &str) -> Option<OnlineAsrEngine> {
 }
 
 /// Set `bpe_vocab` / `modeling_unit=bpe` when `bpe.vocab` exists (hotword encoding).
+///
+/// `bpe.model` (SentencePiece binary) is **not** a substitute — sherpa wants the
+/// text `piece\\tscore` vocab file. Do not point `bpe_vocab` at `.model`.
 pub fn apply_online_bpe_vocab(config: &mut OnlineRecognizerConfig, model_dir: &Path) {
     let vocab = model_dir.join("bpe.vocab");
     if vocab.is_file() {
         config.model_config.bpe_vocab = Some(vocab.display().to_string());
         config.model_config.modeling_unit = Some("bpe".into());
     }
+}
+
+/// When `bpe.vocab` is wired, switch online decode to beam search so
+/// `create_stream_with_hotwords` is safe (mirrors offline Tier-2 at load).
+pub fn enable_online_beam_hotwords(config: &mut OnlineRecognizerConfig) {
+    if config.model_config.bpe_vocab.is_none() {
+        return;
+    }
+    config.decoding_method = Some("modified_beam_search".into());
+    config.max_active_paths = 4;
+    config.hotwords_score = 2.5;
+}
+
+fn online_hotwords_ready(config: &OnlineRecognizerConfig) -> bool {
+    config.model_config.bpe_vocab.is_some()
+        && config.decoding_method.as_deref() == Some("modified_beam_search")
 }
 
 /// Offline equivalent of [`apply_online_bpe_vocab`] for Tier-2 hotword encoding.
@@ -2476,6 +2508,41 @@ mod tests {
         let mut config2 = OnlineRecognizerConfig::default();
         apply_online_bpe_vocab(&mut config2, empty.path());
         assert!(config2.model_config.bpe_vocab.is_none());
+    }
+
+    #[test]
+    fn enable_online_beam_hotwords_requires_bpe_vocab() {
+        let mut greedy = OnlineRecognizerConfig::default();
+        greedy.decoding_method = Some("greedy_search".into());
+        enable_online_beam_hotwords(&mut greedy);
+        assert_eq!(greedy.decoding_method.as_deref(), Some("greedy_search"));
+        assert!(!online_hotwords_ready(&greedy));
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("bpe.vocab"), "▁the\t-1.0\n").unwrap();
+        let mut with_vocab = OnlineRecognizerConfig::default();
+        with_vocab.decoding_method = Some("greedy_search".into());
+        apply_online_bpe_vocab(&mut with_vocab, dir.path());
+        enable_online_beam_hotwords(&mut with_vocab);
+        assert_eq!(
+            with_vocab.decoding_method.as_deref(),
+            Some("modified_beam_search")
+        );
+        assert_eq!(with_vocab.max_active_paths, 4);
+        assert!((with_vocab.hotwords_score - 2.5).abs() < f32::EPSILON);
+        assert!(online_hotwords_ready(&with_vocab));
+    }
+
+    #[test]
+    fn apply_online_bpe_vocab_ignores_bpe_model_binary() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("bpe.model"), b"sentencepiece-binary").unwrap();
+        let mut config = OnlineRecognizerConfig::default();
+        apply_online_bpe_vocab(&mut config, dir.path());
+        assert!(
+            config.model_config.bpe_vocab.is_none(),
+            "bpe.model must not be used as bpe_vocab"
+        );
     }
 
     #[test]

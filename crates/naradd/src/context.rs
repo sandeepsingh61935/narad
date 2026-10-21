@@ -288,6 +288,8 @@ pub const COMMON_UI_LABELS: &[&str] = &[
     "hud", "mic", "microphone", "micro", "desk", "browser", "privacy", "narad",
     "listening", "recording", "dictate", "dictation", "volume", "level", "waveform",
     "idle", "processing", "inserted", "cancelled", "dashboard", "stats", "models",
+    // Hotkey / portal chrome (dictate is Super+D; HUD often shows Super / Supervisor).
+    "super", "supervisor", "shift", "control", "ctrl", "alt", "meta", "win", "windows",
 ];
 
 /// True if `token` is a functional stopword or common UI chrome label.
@@ -540,12 +542,23 @@ mod tests {
                 "microphone".into(),
                 "Privacy".into(),
                 "browser".into(),
+                "Super".into(),
+                "Supervisor".into(),
                 "Bastiat".into(),
             ],
             &dict,
         );
         assert_eq!(out, vec!["Bastiat".to_string()]);
-        for chrome in ["HUD", "mic", "Desk", "microphone", "Privacy", "browser"] {
+        for chrome in [
+            "HUD",
+            "mic",
+            "Desk",
+            "microphone",
+            "Privacy",
+            "browser",
+            "Super",
+            "Supervisor",
+        ] {
             assert!(
                 is_baseline_excluded(chrome),
                 "{chrome} must be baseline-excluded"

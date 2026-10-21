@@ -573,11 +573,15 @@ impl ContextBiasingTrie {
     }
 
     /// Format phrases for sherpa-onnx hotwords (e.g. "APPLE/BANANA/CHERRY").
+    ///
+    /// Drops baseline UI/hotkey chrome (HUD, Super, mic, …) so a stale trie
+    /// cannot re-bias the beam into chrome loops.
     pub fn to_sherpa_hotwords(&self) -> String {
         self.phrases
             .iter()
             .map(|(phrase, _score)| phrase.trim())
             .filter(|p| !p.is_empty())
+            .filter(|p| !crate::context::is_baseline_excluded(p))
             .collect::<Vec<_>>()
             .join("/")
     }

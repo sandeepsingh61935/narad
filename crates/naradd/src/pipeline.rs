@@ -2974,6 +2974,24 @@ pub fn undo_dwell_corrections(
     Ok(())
 }
 
+/// True when the clause is mostly one repeated token (beam-loop garbage).
+///
+/// Skipping n-gram ingest for these prevents CSI from reinforcing HUD/hotkey
+/// chrome loops (`Super Super Super…`, `mic mic…`).
+pub fn is_repetition_loop_utterance(tokens: &[&str]) -> bool {
+    if tokens.len() < 4 {
+        return false;
+    }
+    let mut best = 0usize;
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for t in tokens {
+        let c = counts.entry(*t).and_modify(|n| *n += 1).or_insert(1);
+        best = best.max(*c);
+    }
+    // ≥4 copies of one token, or ≥50% of the utterance is one token.
+    best >= 4 || (best * 2 >= tokens.len())
+}
+
 /// Accept utterance after dwell expiry: n-grams + voice profile (Pillars 3–4).
 pub fn accept_dwell_utterance(
     store: &mut HistoryStore,
@@ -2991,7 +3009,7 @@ pub fn accept_dwell_utterance(
         .filter(|w| !w.is_empty())
         .collect();
     let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    if token_refs.len() >= 2 {
+    if token_refs.len() >= 2 && !is_repetition_loop_utterance(&token_refs) {
         store
             .increment_ngrams(&token_refs)
             .map_err(|e| e.to_string())?;
@@ -3189,6 +3207,23 @@ mod tests {
         assert_eq!(resolved_mode("", "bullet").expect("bullet"), "bullet");
         let err = resolved_mode("nope", "plain").expect_err("nope");
         assert!(err.contains("unknown mode: nope"), "{err}");
+    }
+
+    #[test]
+    fn repetition_loop_utterance_detects_beam_chrome_spam() {
+        assert!(!is_repetition_loop_utterance(&["hello", "world"]));
+        assert!(!is_repetition_loop_utterance(&[
+            "super", "super", "super"
+        ])); // need ≥4
+        assert!(is_repetition_loop_utterance(&[
+            "super", "super", "super", "super", "for", "those"
+        ]));
+        assert!(is_repetition_loop_utterance(&[
+            "mic", "mic", "mic", "mic", "mic", "mic", "desk"
+        ]));
+        assert!(!is_repetition_loop_utterance(&[
+            "csi", "only", "learns", "from", "live", "dwell"
+        ]));
     }
 
     #[test]

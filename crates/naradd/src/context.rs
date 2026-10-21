@@ -280,11 +280,31 @@ async fn enqueue_children<'a>(
 
 const SCAN_EXTENSIONS: &[&str] = &["rs", "ts", "tsx", "js", "py", "go", "md"];
 
+/// Common window-chrome / menu labels excluded even when user vocabulary is empty.
+pub const COMMON_UI_LABELS: &[&str] = &[
+    "file", "edit", "view", "window", "help", "save", "open", "close", "cancel",
+    "apply", "settings", "preferences", "options", "search", "find", "replace",
+    "copy", "paste", "cut", "undo", "redo", "delete", "new", "print", "share",
+    "menu", "toolbar", "sidebar", "panel", "dialog", "button", "label", "tab",
+    "home", "back", "next", "previous", "submit", "reset", "clear", "select",
+    "yes", "exit", "quit", "about", "tools", "extensions", "plugins", "account",
+    "profile", "login", "logout", "password", "email", "status", "loading",
+    "visual", "studio", "code", "chrome", "firefox", "terminal", "documents",
+    "downloads", "desktop", "bookmarks", "history", "favorites",
+];
+
+/// True if `token` is a functional stopword or common UI chrome label.
+pub fn is_baseline_excluded(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    crate::ibus::is_functional_stopword(&lower)
+        || COMMON_UI_LABELS.iter().any(|w| *w == lower.as_str())
+}
+
 /// Filter raw strings into out-of-dictionary screen terms.
 ///
 /// Drops tokens shorter than [`HARVEST_MIN_LEN`], non-identifier-ish strings,
-/// and lowercased lemmas present in `dictionary`. Keeps first-seen casing;
-/// unique, stable order; capped at [`HARVEST_MAX_TOKENS`].
+/// baseline UI/stopword noise, and lowercased lemmas present in `dictionary`.
+/// Keeps first-seen casing; unique, stable order; capped at [`HARVEST_MAX_TOKENS`].
 pub fn filter_harvest_tokens(
     raw: impl IntoIterator<Item = String>,
     dictionary: &HashSet<String>,
@@ -296,6 +316,9 @@ pub fn filter_harvest_tokens(
             continue;
         }
         if !is_identifier_ish(&token) {
+            continue;
+        }
+        if is_baseline_excluded(&token) {
             continue;
         }
         let lower = token.to_ascii_lowercase();
@@ -311,6 +334,17 @@ pub fn filter_harvest_tokens(
         }
     }
     out
+}
+
+/// Split a window title into harvest tokens (same filters as screen terms).
+pub fn tokens_from_window_title(title: &str, dictionary: &HashSet<String>) -> Vec<String> {
+    let raw: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    filter_harvest_tokens(raw, dictionary)
 }
 
 /// Split surrounding text into candidate tokens for the trie.
@@ -479,6 +513,34 @@ mod tests {
             &dict,
         );
         assert_eq!(out, vec!["Bastiat".to_string(), "avarice".to_string()]);
+    }
+
+    #[test]
+    fn filter_drops_common_ui_when_dictionary_empty() {
+        let dict = HashSet::new();
+        let out = filter_harvest_tokens(
+            [
+                "File".into(),
+                "Edit".into(),
+                "Bastiat".into(),
+                "the".into(),
+                "Save".into(),
+                "parakeetCtx".into(),
+            ],
+            &dict,
+        );
+        assert_eq!(out, vec!["Bastiat".to_string(), "parakeetCtx".to_string()]);
+    }
+
+    #[test]
+    fn tokens_from_window_title_filters_like_screen_terms() {
+        let dict = HashSet::from([("code".into())]);
+        let out = tokens_from_window_title("File — Bastiat.rs - Visual Studio Code", &dict);
+        assert!(out.iter().any(|t| t == "Bastiat" || t == "Bastiat.rs" || t.contains("Bastiat")));
+        assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("File")));
+        assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Code"))); // in dict or UI baseline
+        assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Visual")));
+        assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Studio")));
     }
 
     #[test]

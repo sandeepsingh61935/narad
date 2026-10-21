@@ -1037,13 +1037,7 @@ impl PipelineHandle {
         // Union already capped in harvest_on_dictate (≤ HARVEST_MAX_TOKENS).
         let screen = snap.screen_terms;
 
-        let title: Vec<String> = snap
-            .window_name
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(str::trim)
-            .filter(|w| w.len() >= 3)
-            .map(|s| s.to_string())
-            .collect();
+        let title = context::tokens_from_window_title(&snap.window_name, &dict_set);
 
         if let Some(err) = snap.error.as_deref() {
             debug!(error = %err, "dictate harvest soft-fail");

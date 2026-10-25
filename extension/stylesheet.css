@@ -98,17 +98,16 @@
     height: auto;
 }
 
-/* 16-band vocal frequency response waveform */
-.bars,
-.narad-hud-wave {
+/* 16-band vocal frequency response waveform — scoped to Narad HUD only */
+.narad-hud-wave,
+.narad-hud .bars {
     spacing: 0;
     height: 24px;
 }
 
-.bars span,
-.bars StWidget,
-.bars-bar,
-.narad-hud-wave-bar {
+.narad-hud-wave-bar,
+.narad-hud .bars-bar,
+.narad-hud .bars StWidget {
     width: 3px;
     margin: 0 1px;
     border-radius: 1.5px;
@@ -117,7 +116,7 @@
 }
 
 /* Micro status dot */
-.hud-dot {
+.narad-hud .hud-dot {
     width: 6px;
     height: 6px;
     border-radius: 3px;
@@ -125,10 +124,9 @@
     transition-duration: 200ms;
 }
 
-/* Transcribing spinner ring */
-.spinner,
-StIcon.spinner,
-.narad-hud-spinner {
+/* Transcribing spinner ring — do not use bare .spinner (Shell QS uses it) */
+.narad-hud-spinner,
+.narad-hud .spinner {
     width: 14px;
     height: 14px;
     icon-size: 14px;
@@ -136,15 +134,15 @@ StIcon.spinner,
 }
 
 /* Typography & labels */
-.hud-label,
-.narad-hud-text {
+.narad-hud-text,
+.narad-hud .hud-label {
     color: #f0eeeb;
     font-size: 13px;
     font-weight: 500;
 }
 
-.hud-meta,
-.narad-hud-text-muted {
+.narad-hud-text-muted,
+.narad-hud .hud-meta {
     color: #b4b1ad;
     font-size: 12px;
     font-family: "IBM Plex Mono", "Noto Sans Mono", monospace;
@@ -170,7 +168,8 @@ StIcon.spinner,
 
 /* Keycap accelerators in mono style */
 .narad-hud-keycap,
-.kbd {
+.narad-hud .kbd,
+.narad-hud-menu .kbd {
     padding: 1px 6px;
     border-radius: 4px;
     background-color: #383635;
@@ -181,8 +180,8 @@ StIcon.spinner,
     font-weight: 500;
 }
 
-.popup-menu-item .narad-hud-keycap,
-.popup-menu-item .kbd {
+.narad-hud-menu .popup-menu-item .narad-hud-keycap,
+.narad-hud-menu .popup-menu-item .kbd {
     margin-left: 12px;
 }
 
@@ -248,7 +247,7 @@ StIcon.spinner,
 .narad-hud-anchor-copied .ok-icon,
 .narad-hud.is-inserted .ok-icon,
 .narad-hud.is-result .ok-icon,
-.ok-icon {
+.narad-hud .ok-icon {
     color: #57ab5a;
     font-weight: 700;
     font-size: 14px;
@@ -321,10 +320,11 @@ StIcon.spinner,
     border-color: rgba(255, 255, 255, 0.08);
 }
 
-/* Popover context menu (Libadwaita dark surface) */
-.popover,
-.popup-menu,
-.popup-menu-content {
+/* HUD context menu only — class set on PopupMenu.actor (Shell also puts
+ * popup-menu on that actor; content/items are descendants). Never unscoped
+ * .popup-menu* / .popover: those are stock Shell Quick Settings / panel menus. */
+.narad-hud-menu.popup-menu,
+.narad-hud-menu .popup-menu-content {
     background-color: rgba(45, 44, 43, 0.98);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 10px;
@@ -333,7 +333,7 @@ StIcon.spinner,
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
 }
 
-.popup-menu-item {
+.narad-hud-menu .popup-menu-item {
     color: #f0eeeb;
     border-radius: 6px;
     padding: 6px 10px;
@@ -342,15 +342,15 @@ StIcon.spinner,
     font-weight: 500;
 }
 
-.popup-menu-item:hover,
-.popup-menu-item:focus,
-.popup-menu-item:active,
-.popup-menu-item.selected {
+.narad-hud-menu .popup-menu-item:hover,
+.narad-hud-menu .popup-menu-item:focus,
+.narad-hud-menu .popup-menu-item:active,
+.narad-hud-menu .popup-menu-item.selected {
     background-color: #383635;
     color: #f0eeeb;
 }
 
-.popup-separator-menu-item {
+.narad-hud-menu .popup-separator-menu-item {
     background-color: rgba(255, 255, 255, 0.08);
     height: 1px;
     margin: 4px 6px;

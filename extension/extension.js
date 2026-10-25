@@ -569,7 +569,8 @@ export default class NaradExtension extends Extension {
 
     _buildDotMenu() {
         this._menu = new PopupMenu.PopupMenu(this._anchor, 0.5, St.Side.TOP);
-        this._menu.actor.add_style_class_name('popover');
+        // narad-hud-menu scopes stylesheet rules so stock Shell popups stay Adwaita.
+        this._menu.actor.add_style_class_name('narad-hud-menu');
         Main.uiGroup.add_child(this._menu.actor);
         this._menu.actor.hide();
         this._menuManager = new PopupMenu.PopupMenuManager(this._root);
@@ -1297,7 +1298,7 @@ export default class NaradExtension extends Extension {
     _scheduleIdle(ms) {
         this._outcomeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._outcomeTimer = 0;
-            if (['inserted', 'copied', 'cancelled', 'error'].includes(this._state))
+            if (['inserted', 'copied', 'cancelled', 'error', 'undone'].includes(this._state))
                 this._applyState('idle');
             return GLib.SOURCE_REMOVE;
         });

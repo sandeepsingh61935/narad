@@ -1,7 +1,6 @@
 //! Client proxy and method signatures for `dev.narad.Daemon` (Phase 1).
 //!
-//! Phase 2+ D-Bus methods still omitted:
-//! `ListModels`, `SetActiveModel`, `Benchmark`.
+//! `ListModels`, `SetActiveModel`, `Benchmark` are included (FR-MDL-1, FR-MDL-10).
 //! `SelectionCommand` is included (FR-INS-6).
 //! `Transcribe` is included (FR-ASR-6).
 //! `PasteLast` is included (FR-INS-4).
@@ -12,7 +11,7 @@
 //! `Export` and `DeleteAll` are included (FR-HIS-6).
 //! `Stats` is included (FR-HIS-8).
 
-use crate::types::{HistoryEntry, HistoryStats};
+use crate::types::{HistoryEntry, HistoryStats, ModelInfo};
 use zbus::proxy;
 
 /// Phase 1 D-Bus interface for the Narad daemon (ARCHITECTURE §6).
@@ -145,4 +144,21 @@ pub trait Daemon {
     /// Floating HUD visibility (ARCHITECTURE §6 / FR-DOT-3). Writable; proxy exposes `set_hud_visible`.
     #[zbus(property)]
     fn hud_visible(&self) -> zbus::Result<bool>;
+
+    /// List locally installed model packs.
+    async fn list_models(&self) -> zbus::Result<Vec<ModelInfo>>;
+
+    /// Hot-swap active speech model at runtime (FR-MDL-10).
+    async fn set_active_model(&self, model_type: &str, model_id: &str) -> zbus::Result<()>;
+
+    /// Benchmark decode latency of an installed model (returns warm_decode_ms and rtf).
+    async fn benchmark(&self, model_id: &str) -> zbus::Result<(f64, f64)>;
+
+    /// Current active ASR engine identifier.
+    #[zbus(property)]
+    fn active_engine(&self) -> zbus::Result<String>;
+
+    /// Emitted when active model is changed at runtime.
+    #[zbus(signal)]
+    fn active_model_changed(&self, model_type: &str, model_id: &str) -> zbus::Result<()>;
 }

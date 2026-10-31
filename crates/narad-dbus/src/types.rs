@@ -62,3 +62,13 @@ pub struct HistoryStats {
     pub from_day: String,
     pub to_day: String,
 }
+
+/// One model pack reported by [`crate::DaemonProxy::list_models`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub architecture: String,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}

@@ -2,21 +2,15 @@
 //!
 //! Interface sketch: `docs/ARCHITECTURE.md` §6.
 //!
-//! ## Phase 1 surface
-//!
 //! Methods: `Start`, `Stop`, `Cancel`, `Toggle`, `SelectionCommand` (FR-INS-6),
 //! `History`, `ReinsertEntry`, `DeleteEntries`,
 //! `PasteLast` (FR-INS-4), `UndoLast` (FR-INS-5), `ReportFocus` (FR-CTX-1),
 //! `ReadAudio` and `Retranscribe` (FR-HIS-5), `SetPinned`, `SetTags`,
 //! `Export`, and `DeleteAll` (FR-HIS-6), `Stats` (FR-HIS-8),
-//! `Transcribe` (FR-ASR-6).
-//! Signals: `StateChanged`, `Level`, `EntryAdded`.
-//! Properties: `Mode` (writable), `Paused` (writable), `HudVisible` (writable).
-//!
-//! ## Deferred (Phase 2+)
-//!
-//! Not defined in this crate yet:
-//! `ListModels`, `SetActiveModel`, `Benchmark`.
+//! `Transcribe` (FR-ASR-6),
+//! `ListModels`, `SetActiveModel`, `Benchmark` (FR-MDL-1, FR-MDL-10).
+//! Signals: `StateChanged`, `Level`, `EntryAdded`, `ActiveModelChanged`.
+//! Properties: `Mode` (writable), `Paused` (writable), `HudVisible` (writable), `ActiveEngine`.
 
 pub const SERVICE_NAME: &str = "dev.narad.Daemon";
 pub const OBJECT_PATH: &str = "/dev/narad/Daemon";
@@ -26,12 +20,12 @@ pub const PROP_HUD_VISIBLE: &str = "HudVisible";
 pub mod daemon_iface;
 pub mod types;
 
-/// Client proxy for Phase 1 methods, signals, and properties.
+/// Client proxy for daemon methods, signals, and properties.
 ///
 /// The `#[zbus::proxy]` definition in [`daemon_iface`] uses an internal trait name `Daemon`;
 /// zbus expands it into this type (the trait itself is not exported).
 pub use daemon_iface::DaemonProxy;
-pub use types::{HistoryEntry, HistoryStats, SessionState};
+pub use types::{HistoryEntry, HistoryStats, ModelInfo, SessionState};
 
 #[cfg(test)]
 mod tests {
@@ -228,5 +222,16 @@ mod tests {
             tags: Vec::new(),
         };
         assert_eq!(entry.kind, "retranscribe");
+    }
+
+    #[test]
+    fn model_management_methods_are_on_the_daemon_proxy() {
+        async fn assert_sig(proxy: &DaemonProxy<'_>) {
+            let _ = proxy.list_models().await;
+            let _ = proxy.set_active_model("asr", "parakeet-ctc-110m-int8").await;
+            let _ = proxy.benchmark("parakeet-ctc-110m-int8").await;
+            let _ = proxy.active_engine().await;
+        }
+        let _ = assert_sig;
     }
 }

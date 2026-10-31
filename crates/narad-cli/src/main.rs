@@ -83,6 +83,11 @@ enum ModelsAction {
         #[arg(value_name = "MODEL_ID")]
         id: String,
     },
+    /// Hot-swap active speech model at runtime (FR-MDL-10)
+    Set {
+        #[arg(value_name = "MODEL_ID")]
+        id: String,
+    },
     /// Remove an installed speech model pack from disk
     Remove {
         #[arg(value_name = "MODEL_ID")]
@@ -178,21 +183,45 @@ async fn main() -> Result<()> {
         },
         Commands::Models { action } => match action {
             ModelsAction::List => {
-                let active_model = get_active_model();
-                println!(
-                    "{:<24} {:<16} {:<10} {}",
-                    "ID", "Architecture", "Size", "Status"
-                );
-                for m in CATALOG_MODELS {
-                    let status = if m.id == active_model {
-                        "Active"
-                    } else if is_model_installed(m.id) {
-                        "Installed"
-                    } else {
-                        "Available"
-                    };
-                    println!("{:<24} {:<16} {:<10} {}", m.id, m.arch, m.size, status);
+                if let Ok(models) = proxy.list_models().await {
+                    println!(
+                        "{:<28} {:<24} {:<12} {}",
+                        "ID", "Architecture", "Size", "Status"
+                    );
+                    for m in models {
+                        let status = if m.is_active {
+                            "Active"
+                        } else {
+                            "Installed"
+                        };
+                        let size_str = if m.size_bytes > 0 {
+                            format!("{:.1} MB", m.size_bytes as f64 / 1_048_576.0)
+                        } else {
+                            "—".to_string()
+                        };
+                        println!("{:<28} {:<24} {:<12} {}", m.id, m.architecture, size_str, status);
+                    }
+                } else {
+                    let active_model = get_active_model();
+                    println!(
+                        "{:<24} {:<16} {:<10} {}",
+                        "ID", "Architecture", "Size", "Status"
+                    );
+                    for m in CATALOG_MODELS {
+                        let status = if m.id == active_model {
+                            "Active"
+                        } else if is_model_installed(m.id) {
+                            "Installed"
+                        } else {
+                            "Available"
+                        };
+                        println!("{:<24} {:<16} {:<10} {}", m.id, m.arch, m.size, status);
+                    }
                 }
+            }
+            ModelsAction::Set { id } => {
+                proxy.set_active_model("asr", &id).await.context("set active model")?;
+                println!("Active speech model set to: {id}");
             }
             ModelsAction::Benchmark => {
                 println!(

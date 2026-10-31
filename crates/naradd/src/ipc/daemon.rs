@@ -35,6 +35,15 @@ impl DaemonIpc {
     pub async fn emit_partial_transcript(emitter: &SignalEmitter<'_>, text: &str) -> zbus::Result<()> {
         Self::partial_transcript(emitter, text).await
     }
+
+    /// Emit `ActiveModelChanged` on model swap.
+    pub async fn emit_active_model_changed(
+        emitter: &SignalEmitter<'_>,
+        model_type: &str,
+        model_id: &str,
+    ) -> zbus::Result<()> {
+        Self::active_model_changed(emitter, model_type, model_id).await
+    }
 }
 
 #[interface(name = "dev.narad.Daemon")]
@@ -330,6 +339,48 @@ impl DaemonIpc {
     async fn set_hud_visible(&self, value: bool) -> zbus::fdo::Result<()> {
         self.pipeline.set_hud_visible(value).map_err(lock_err)
     }
+
+    async fn list_models(
+        &self,
+        #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<Vec<narad_dbus::ModelInfo>> {
+        self.pipeline.list_models().map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn set_active_model(
+        &self,
+        model_type: &str,
+        model_id: &str,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.pipeline
+            .set_active_model(model_type, model_id)
+            .map_err(zbus::fdo::Error::Failed)?;
+        let _ = Self::active_model_changed(&emitter, model_type, model_id).await;
+        Ok(())
+    }
+
+    async fn benchmark(
+        &self,
+        model_id: &str,
+        #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<(f64, f64)> {
+        self.pipeline
+            .benchmark(model_id)
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    #[zbus(property)]
+    async fn active_engine(&self) -> zbus::fdo::Result<String> {
+        self.pipeline.active_engine().map_err(lock_err)
+    }
+
+    #[zbus(signal)]
+    async fn active_model_changed(
+        emitter: &SignalEmitter<'_>,
+        model_type: &str,
+        model_id: &str,
+    ) -> zbus::Result<()>;
 }
 
 pub fn core_history_to_dbus(entry: &CoreHistoryEntry) -> HistoryEntry {
@@ -510,5 +561,20 @@ mod tests {
         );
         let ipc = DaemonIpc::new(pipe);
         ipc.selection_command().await.expect("selection_command");
+    }
+
+    #[tokio::test]
+    async fn daemon_ipc_model_properties_and_listing() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(dir.path().join("t.db")).expect("open");
+        let pipe = crate::pipeline::PipelineHandle::new(
+            crate::config::NaradConfig::default(),
+            store,
+            None,
+            dir.path().join("audio"),
+        );
+        let ipc = DaemonIpc::new(pipe);
+        let active = ipc.active_engine().await.expect("active_engine");
+        assert_eq!(active, "parakeet-ctc-110m-int8");
     }
 }

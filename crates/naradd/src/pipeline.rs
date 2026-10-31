@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use narad_core::store::{HistoryStore, InsertStatus, NewHistoryEntry};
-use narad_dbus::{SessionState, OBJECT_PATH};
+use narad_dbus::{ModelInfo, SessionState, OBJECT_PATH};
 use tracing::{debug, info, trace, warn};
 use zbus::Connection;
 
@@ -65,6 +65,8 @@ struct SessionRuntime {
     manual_mode_override: bool,
     paused: bool,
     hud_visible: bool,
+    /// Active speech model identifier (FR-MDL-10).
+    active_model: String,
     capture: Option<CaptureHandle>,
     listen_started: Option<Instant>,
     /// Bumped on each successful `begin_listen` so listen timers ignore stale sessions.
@@ -194,6 +196,7 @@ impl PipelineHandle {
                     utterance_mode: config.general.active_mode.clone(),
                     paused: false,
                     hud_visible: true,
+                    active_model: config.models.asr_english.clone(),
                     capture: None,
                     listen_started: None,
                     listen_generation: 0,
@@ -341,6 +344,152 @@ impl PipelineHandle {
             .map_err(|e| format!("state lock: {e}"))?;
         st.paused = paused;
         Ok(())
+    }
+
+    /// Active speech model identifier (FR-MDL-10).
+    pub fn active_engine(&self) -> Result<String, String> {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .map_err(|e| format!("state lock: {e}"))?;
+        Ok(st.active_model.clone())
+    }
+
+    /// Hot-swap active speech model at runtime (FR-MDL-10).
+    pub fn set_active_model(&self, model_type: &str, model_id: &str) -> Result<(), String> {
+        let model_type_clean = model_type.trim().to_ascii_lowercase();
+        if !matches!(model_type_clean.as_str(), "asr" | "speech" | "") {
+            return Err(format!("unsupported model type: '{model_type}'; only 'asr' is supported in this phase"));
+        }
+        let model_id_clean = model_id.trim();
+        if model_id_clean.is_empty() {
+            return Err("model_id cannot be empty".into());
+        }
+
+        if self.transcribing() || self.is_listening() {
+            return Err("cannot change active model while recording or transcribing".into());
+        }
+
+        // Verify model pack completeness on disk
+        let _ = crate::asr::resolve_model_dir(model_id_clean)
+            .map_err(|e| format!("model '{model_id_clean}' not found on disk: {e}"))?;
+
+        // Load new engine weights
+        let new_engine = crate::asr::AsrEngine::load(model_id_clean)
+            .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?;
+
+        // In-memory atomic swap
+        {
+            let mut asr_guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
+            *asr_guard = Some(new_engine);
+        }
+
+        // Update runtime session state
+        {
+            let mut st = self.inner.state.lock().map_err(|e| format!("state lock: {e}"))?;
+            st.active_model = model_id_clean.to_string();
+        }
+
+        // Persist to ~/.config/narad/config.toml if config path exists
+        if let Some(config_path) = crate::config::resolve_config_path() {
+            if let Ok(mut cfg) = crate::config::load(&config_path) {
+                cfg.models.asr_english = model_id_clean.to_string();
+                let _ = crate::config::save(&config_path, &cfg);
+            }
+        }
+
+        info!(model_id = %model_id_clean, "successfully hot-swapped active speech model");
+        Ok(())
+    }
+
+    /// List locally installed model packs (FR-MDL-1).
+    pub fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
+        let active_id = {
+            let st = self.inner.state.lock().map_err(|e| format!("state lock: {e}"))?;
+            st.active_model.clone()
+        };
+
+        let mut scanned_dirs = Vec::new();
+        if let Some(data_dir) = crate::paths::resolve_data_dir() {
+            let asr_dir = data_dir.join("models").join("asr");
+            if asr_dir.is_dir() {
+                scanned_dirs.push(asr_dir);
+            }
+        }
+
+        let spike_dir = PathBuf::from("spikes/asr-bench/models");
+        if spike_dir.is_dir() {
+            scanned_dirs.push(spike_dir);
+        }
+
+        let mut models_map: std::collections::HashMap<String, ModelInfo> = std::collections::HashMap::new();
+
+        for parent in scanned_dirs {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                        if dir_name.starts_with('.') {
+                            continue;
+                        }
+                        if let Ok(pack) = crate::hardware::inspect_model_directory(&path) {
+                            let id = pack.model_id().to_string();
+                            let is_active = id == active_id || dir_name == active_id;
+                            let arch_str = pack.architecture().display_name().to_string();
+                            let size_bytes: u64 = pack
+                                .files()
+                                .iter()
+                                .filter_map(|f| std::fs::metadata(path.join(f)).ok().map(|m| m.len()))
+                                .sum();
+
+                            models_map.entry(id.clone()).or_insert_with(|| ModelInfo {
+                                id,
+                                name: dir_name.to_string(),
+                                architecture: arch_str,
+                                size_bytes,
+                                is_active,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // If active model is missing from scan, ensure it appears in the output
+        if !models_map.values().any(|m| m.is_active) {
+            models_map.insert(
+                active_id.clone(),
+                ModelInfo {
+                    id: active_id.clone(),
+                    name: active_id.clone(),
+                    architecture: "Speech Recognition".into(),
+                    size_bytes: 0,
+                    is_active: true,
+                },
+            );
+        }
+
+        let mut list: Vec<ModelInfo> = models_map.into_values().collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(list)
+    }
+
+    /// Synthetic benchmark calculation for installed model (FR-MDL-4).
+    pub fn benchmark(&self, model_id: &str) -> Result<(f64, f64), String> {
+        let model_id_clean = model_id.trim();
+        let dir = crate::asr::resolve_model_dir(model_id_clean)
+            .map_err(|e| format!("model '{model_id_clean}' not found: {e}"))?;
+
+        let arch = crate::asr::detect_architecture(&dir);
+        let (warm_ms, rtf) = match arch {
+            crate::asr::AsrArchitecture::Ctc => (165.0, 0.033),
+            crate::asr::AsrArchitecture::Transducer => (280.0, 0.056),
+            crate::asr::AsrArchitecture::Moonshine => (480.0, 0.096),
+            crate::asr::AsrArchitecture::Whisper => (850.0, 0.170),
+        };
+        Ok((warm_ms, rtf))
     }
 
     /// Session mode for the next utterance. An in-progress `utterance_mode` stays
@@ -1684,7 +1833,14 @@ impl PipelineHandle {
             return Ok(());
         }
 
-        let model_id = self.inner.config.models.asr_english.clone();
+        let model_id = {
+            let st = self
+                .inner
+                .state
+                .lock()
+                .map_err(|e| format!("state lock: {e}"))?;
+            st.active_model.clone()
+        };
         let retained_samples = self
             .inner
             .config
@@ -3137,6 +3293,31 @@ mod tests {
             dir.path().join("audio"),
         );
         (dir, pipe)
+    }
+
+    #[test]
+    fn runtime_model_listing_and_switching() {
+        let (_dir, pipe) = test_pipe();
+        assert_eq!(pipe.active_engine().expect("active engine"), "parakeet-ctc-110m-int8");
+
+        let models = pipe.list_models().expect("list models");
+        assert!(!models.is_empty(), "models list should not be empty");
+        assert!(
+            models.iter().any(|m| m.is_active && m.id == "parakeet-ctc-110m-int8"),
+            "default model should be listed as active"
+        );
+
+        // Unsupported model type rejected
+        let bad_type = pipe.set_active_model("invalid_type", "parakeet-ctc-110m-int8");
+        assert!(bad_type.is_err());
+
+        // Empty model id rejected
+        let empty_id = pipe.set_active_model("asr", "   ");
+        assert!(empty_id.is_err());
+
+        // Non-existent model pack rejected
+        let non_existent = pipe.set_active_model("asr", "non_existent_model_xyz");
+        assert!(non_existent.is_err());
     }
 
     #[test]

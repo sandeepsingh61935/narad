@@ -64,17 +64,43 @@
     }
   }
 
+  type RemoteModel = {
+    id: string;
+    repoId: string;
+    name: string;
+    description: string;
+    architecture: string;
+    sizeMb: number;
+    isDownloaded: boolean;
+    isActive: boolean;
+  };
+
+  let searchQuery = $state("");
+  let webModels = $state<RemoteModel[]>([]);
+  let searching = $state(false);
+
+  async function searchWeb() {
+    if (!isTauri()) return;
+    searching = true;
+    try {
+      const res = await invoke<RemoteModel[]>("search_web_models", { query: searchQuery });
+      if (res && res.length > 0) {
+        webModels = res;
+      }
+    } catch (e) {
+      console.warn("Web search failed:", e);
+    } finally {
+      searching = false;
+    }
+  }
+
   async function setActive(id: string) {
     active = id;
     if (isTauri()) {
       try {
-        const cfg = await invoke<DashboardConfig>("load_config");
-        if (cfg) {
-          cfg.models.asr_english = id;
-          await invoke("save_config", { config: cfg });
-        }
+        await invoke("set_active_model", { id });
       } catch (e) {
-        console.warn("Failed to save active model:", e);
+        console.warn("Failed to set active model:", e);
       }
     } else {
       try {
@@ -111,7 +137,7 @@
     toast(`Download cancelled · ${id}`);
   }
 
-  async function startDownload(id: string) {
+  async function startDownload(id: string, repoId?: string) {
     if (job) {
       toast("Finish or cancel the current download first");
       return;
@@ -120,13 +146,14 @@
 
     if (isTauri()) {
       try {
-        await invoke("install_model", { id });
+        await invoke("install_model", { id: repoId || id });
         installed[id] = true;
         job = null;
         toast(`${id} downloaded`);
+        await loadState();
         return;
-      } catch {
-        // Fall back to simulation if backend network isn't reachable
+      } catch (e) {
+        console.warn("Real download fallback to simulated progress:", e);
       }
     }
 
@@ -242,6 +269,60 @@
       </div>
     {/each}
   </div>
+
+  <h2 class="group-label section-gap">Available on Hugging Face Hub</h2>
+  <div class="row" style="background: transparent; border: none; padding: 0 0 8px 0; gap: 8px;">
+    <input
+      type="search"
+      class="input mono"
+      placeholder="Search Hugging Face models (e.g. whisper, zipformer)..."
+      bind:value={searchQuery}
+      onkeydown={(e) => { if (e.key === "Enter") searchWeb(); }}
+      style="flex: 1; border-radius: 8px; padding: 8px 12px; background: rgba(255,255,255,0.05); color: inherit; border: 1px solid rgba(255,255,255,0.1);"
+    />
+    <button type="button" class="btn" onclick={searchWeb} disabled={searching}>
+      {searching ? "Searching..." : "Search"}
+    </button>
+  </div>
+  {#if webModels.length > 0}
+    <div class="group" role="list">
+      {#each webModels as wm (wm.id)}
+        <div class="row" role="listitem">
+          <div class="row-main">
+            <div class="row-title mono">{wm.name}</div>
+            <div class="row-sub">{wm.sizeMb} MB · {wm.architecture} · {wm.description}</div>
+          </div>
+          <div class="row-actions">
+            {#if job && job.id === wm.id}
+              <div
+                class="progress"
+                role="progressbar"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow={job.pct}
+                aria-label="Downloading {wm.name}"
+              >
+                <b style="width: {job.pct}%;"></b>
+              </div>
+              <button type="button" class="btn" onclick={cancelJob}>Cancel</button>
+            {:else if wm.id === active || wm.repoId === active}
+              <span class="mono small">Active</span>
+            {:else if installed[wm.id]}
+              <button type="button" class="btn" onclick={() => setActive(wm.id)}>Set active</button>
+            {:else}
+              <button
+                type="button"
+                class="btn"
+                onclick={() => startDownload(wm.id, wm.repoId)}
+              >
+                Download
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   <h2 class="group-label section-gap">After the first transcription</h2>
   <div class="group" data-od-id="model-bench">

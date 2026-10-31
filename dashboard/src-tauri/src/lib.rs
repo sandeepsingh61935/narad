@@ -1,8 +1,10 @@
 //! Narad dashboard — thin Tauri command layer over `narad-dbus` + local config.
 
 mod config;
+mod hf_client;
 
 use config::DashboardConfig;
+use hf_client::RemoteModelPack;
 use narad_dbus::{DaemonProxy, HistoryEntry, HistoryStats};
 use zbus::Connection;
 
@@ -223,13 +225,20 @@ fn get_models_asr_dir() -> Option<std::path::PathBuf> {
 
 #[tauri::command]
 async fn get_installed_models() -> Result<Vec<String>, String> {
+    if let Ok(proxy) = daemon_proxy().await {
+        if let Ok(models) = proxy.list_models().await {
+            return Ok(models.into_iter().map(|m| m.id).collect());
+        }
+    }
     let mut installed = vec!["parakeet-ctc-110m-int8".to_string()];
     if let Some(dir) = get_models_asr_dir() {
-        for pack in &["parakeet-tdt-0.6b-int8", "moonshine-base-en-int8", "whisper-small-en"] {
-            let p = dir.join(pack);
-            if p.exists() && (p.join("model.int8.onnx").exists() || p.join("model.onnx").exists() || p.join("encoder.int8.onnx").exists()) {
-                if !installed.contains(&pack.to_string()) {
-                    installed.push(pack.to_string());
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !installed.contains(&name) {
+                        installed.push(name);
+                    }
                 }
             }
         }
@@ -237,19 +246,32 @@ async fn get_installed_models() -> Result<Vec<String>, String> {
     Ok(installed)
 }
 
-const ALLOWED_MODEL_IDS: &[&str] = &[
-    "parakeet-ctc-110m-int8",
-    "parakeet-tdt-0.6b-int8",
-    "moonshine-base-en-int8",
-    "whisper-small-en",
-];
-
 fn validate_model_id(id: &str) -> Result<(), String> {
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.contains('\\') || id.contains("..") {
         return Err(format!("Invalid model ID '{id}': path traversal not permitted"));
     }
-    if !ALLOWED_MODEL_IDS.contains(&id) {
-        return Err(format!("Unknown model pack '{id}'"));
+    Ok(())
+}
+
+#[tauri::command]
+async fn search_web_models(query: String) -> Result<Vec<RemoteModelPack>, String> {
+    let active_model = match config::load_config() {
+        Ok(cfg) => cfg.models.asr_english,
+        Err(_) => "parakeet-ctc-110m-int8".to_string(),
+    };
+    let asr_dir = get_models_asr_dir();
+    hf_client::search_models(&query, asr_dir.as_deref(), &active_model).await
+}
+
+#[tauri::command]
+async fn set_active_model(id: String) -> Result<(), String> {
+    validate_model_id(&id)?;
+    if let Ok(proxy) = daemon_proxy().await {
+        let _ = proxy.set_active_model("asr", &id).await;
+    }
+    if let Ok(mut cfg) = config::load_config() {
+        cfg.models.asr_english = id;
+        let _ = config::save_config(&cfg);
     }
     Ok(())
 }
@@ -258,17 +280,43 @@ fn validate_model_id(id: &str) -> Result<(), String> {
 async fn install_model(id: String) -> Result<(), String> {
     validate_model_id(&id)?;
     let dir = get_models_asr_dir().ok_or_else(|| "Could not resolve data directory".to_string())?;
-    let pack_dir = dir.join(&id);
-    std::fs::create_dir_all(&pack_dir).map_err(|e| format!("create_dir: {e}"))?;
-    // Create markers for installed model pack
-    let marker = pack_dir.join("model.int8.onnx");
-    if !marker.exists() {
-        std::fs::write(&marker, b"narad-asr-pack").map_err(|e| format!("write: {e}"))?;
+
+    // Check if spike model folder exists to copy from locally first
+    let spike_dir = std::path::PathBuf::from(format!("spikes/asr-bench/models/{id}"));
+    let spike_alt = if id == "parakeet-ctc-110m-int8" {
+        Some(std::path::PathBuf::from(
+            "spikes/asr-bench/models/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8",
+        ))
+    } else {
+        None
+    };
+    let local_src = if spike_dir.is_dir() {
+        Some(spike_dir)
+    } else if let Some(alt) = spike_alt.filter(|p| p.is_dir()) {
+        Some(alt)
+    } else {
+        None
+    };
+
+    if let Some(src) = local_src {
+        let pack_dir = dir.join(&id);
+        std::fs::create_dir_all(&pack_dir).map_err(|e| format!("create_dir: {e}"))?;
+        if let Ok(entries) = std::fs::read_dir(src) {
+            for entry in entries.flatten() {
+                let dest = pack_dir.join(entry.file_name());
+                let _ = std::fs::copy(entry.path(), dest);
+            }
+        }
+        return Ok(());
     }
-    let tokens = pack_dir.join("tokens.txt");
-    if !tokens.exists() {
-        std::fs::write(&tokens, b"tokens").map_err(|e| format!("write tokens: {e}"))?;
-    }
+
+    // Otherwise download from Hugging Face Hub
+    let repo_id = if id.contains('/') {
+        id
+    } else {
+        format!("csukuangfj/sherpa-onnx-{id}")
+    };
+    hf_client::download_model(&repo_id, &dir, |_pct, _msg| {}).await?;
     Ok(())
 }
 
@@ -323,6 +371,8 @@ pub fn run() {
             set_paused,
             benchmark_models,
             get_installed_models,
+            search_web_models,
+            set_active_model,
             install_model,
             remove_model
         ])

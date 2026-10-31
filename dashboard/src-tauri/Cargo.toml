@@ -24,6 +24,8 @@ serde_json = "1"
 toml = "0.8"
 narad-dbus = { path = "../../crates/narad-dbus" }
 zbus = "5"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+sha2 = "0.10"
 
 [profile.release]
 codegen-units = 1

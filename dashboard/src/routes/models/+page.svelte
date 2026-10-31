@@ -18,11 +18,88 @@
     { id: "large-v3", size: "3.1 GB", note: "Published weight · heavy on CPU-only machines" }
   ];
 
+  type RemoteModel = {
+    id: string;
+    repoId: string;
+    name: string;
+    description: string;
+    architecture: string;
+    sizeMb: number;
+    isDownloaded: boolean;
+    isActive: boolean;
+  };
+
+  const CURATED_WEB_MODELS: RemoteModel[] = [
+    {
+      id: "sherpa-onnx-whisper-tiny",
+      repoId: "csukuangfj/sherpa-onnx-whisper-tiny",
+      name: "Whisper Tiny (Multi-lingual)",
+      description: "Multilingual Whisper tiny quantized for fast dictation",
+      architecture: "whisper",
+      sizeMb: 75,
+      isDownloaded: false,
+      isActive: false,
+    },
+    {
+      id: "sherpa-onnx-whisper-base",
+      repoId: "csukuangfj/sherpa-onnx-whisper-base",
+      name: "Whisper Base (Multi-lingual)",
+      description: "Fast multi-lingual Whisper model quantized for real-time dictation",
+      architecture: "whisper",
+      sizeMb: 142,
+      isDownloaded: false,
+      isActive: false,
+    },
+    {
+      id: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      repoId: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      name: "SenseVoice Multi-lingual (50x Faster)",
+      description: "Ultra-low latency multilingual ASR with emotion & audio event detection",
+      architecture: "sense-voice",
+      sizeMb: 230,
+      isDownloaded: false,
+      isActive: false,
+    },
+    {
+      id: "sherpa-onnx-moonshine-tiny-en-int8",
+      repoId: "csukuangfj/sherpa-onnx-moonshine-tiny-en-int8",
+      name: "Moonshine Tiny English (INT8)",
+      description: "Optimized for resource-constrained edge devices with ultra-fast RTF",
+      architecture: "moonshine",
+      sizeMb: 60,
+      isDownloaded: false,
+      isActive: false,
+    },
+    {
+      id: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
+      repoId: "csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
+      name: "Streaming Zipformer 20M English",
+      description: "Streaming transducer model, ultra-lightweight 20M params",
+      architecture: "zipformer",
+      sizeMb: 85,
+      isDownloaded: false,
+      isActive: false,
+    },
+    {
+      id: "sherpa-onnx-whisper-small",
+      repoId: "csukuangfj/sherpa-onnx-whisper-small",
+      name: "Whisper Small (High accuracy)",
+      description: "Accurate multi-lingual transcription with punctuation",
+      architecture: "whisper",
+      sizeMb: 466,
+      isDownloaded: false,
+      isActive: false,
+    }
+  ];
+
   let installed = $state<Record<string, boolean>>({ tiny: true, base: true, small: true });
+  let customInstalled = $state<ModelItem[]>([]);
   let active = $state("small");
   let job = $state<{ id: string; pct: number } | null>(null);
   let jobTimer: ReturnType<typeof setInterval> | null = null;
   let focusIndex = $state(2);
+
+  let allLocalModels = $derived([...CATALOG, ...customInstalled]);
 
   async function loadState() {
     if (isTauri()) {
@@ -30,7 +107,7 @@
         const cfg = await invoke<DashboardConfig>("load_config");
         if (cfg?.models?.asr_english) {
           active = cfg.models.asr_english;
-          const idx = CATALOG.findIndex((m) => m.id === active);
+          const idx = allLocalModels.findIndex((m) => m.id === active);
           if (idx >= 0) focusIndex = idx;
         }
       } catch {}
@@ -39,8 +116,20 @@
         const res = await invoke<string[]>("get_installed_models");
         if (res && res.length > 0) {
           const map: Record<string, boolean> = {};
-          res.forEach((id) => { map[id] = true; });
+          const extra: ModelItem[] = [];
+          res.forEach((id) => {
+            map[id] = true;
+            if (!CATALOG.some((c) => c.id === id)) {
+              const foundWeb = CURATED_WEB_MODELS.find((w) => w.id === id || w.repoId === id);
+              extra.push({
+                id,
+                size: foundWeb ? `${foundWeb.sizeMb} MB` : "Local weight",
+                note: foundWeb ? foundWeb.description : "Downloaded model",
+              });
+            }
+          });
           installed = { ...installed, ...map };
+          customInstalled = extra;
         }
       } catch {}
     } else {
@@ -59,27 +148,20 @@
         const storedActive = localStorage.getItem("narad.model");
         if (storedActive) active = storedActive;
       } catch {}
-      const idx = CATALOG.findIndex((m) => m.id === active);
+      const idx = allLocalModels.findIndex((m) => m.id === active);
       if (idx >= 0) focusIndex = idx;
     }
   }
 
-  type RemoteModel = {
-    id: string;
-    repoId: string;
-    name: string;
-    description: string;
-    architecture: string;
-    sizeMb: number;
-    isDownloaded: boolean;
-    isActive: boolean;
-  };
-
   let searchQuery = $state("");
-  let webModels = $state<RemoteModel[]>([]);
+  let webModels = $state<RemoteModel[]>(CURATED_WEB_MODELS);
   let searching = $state(false);
 
   async function searchWeb() {
+    if (!searchQuery.trim()) {
+      webModels = CURATED_WEB_MODELS;
+      return;
+    }
     if (!isTauri()) return;
     searching = true;
     try {
@@ -172,7 +254,7 @@
   }
 
   function act() {
-    const model = CATALOG[focusIndex];
+    const model = allLocalModels[focusIndex];
     if (!model) return;
     if (job && job.id === model.id) {
       cancelJob();
@@ -191,7 +273,7 @@
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.key === "j" || e.key === "ArrowDown") {
       e.preventDefault();
-      focusIndex = Math.min(CATALOG.length - 1, focusIndex + 1);
+      focusIndex = Math.min(allLocalModels.length - 1, focusIndex + 1);
     } else if (e.key === "k" || e.key === "ArrowUp") {
       e.preventDefault();
       focusIndex = Math.max(0, focusIndex - 1);
@@ -222,7 +304,7 @@
 
   <h2 class="group-label" id="installed-label">On this machine</h2>
   <div class="group" id="model-list" data-od-id="model-list" role="list">
-    {#each CATALOG as model, i (model.id)}
+    {#each allLocalModels as model, i (model.id)}
       <div
         class="row {i === focusIndex ? 'is-selected' : ''}"
         role="listitem"
@@ -271,15 +353,18 @@
   </div>
 
   <h2 class="group-label section-gap">Available on Hugging Face Hub</h2>
-  <div class="row" style="background: transparent; border: none; padding: 0 0 8px 0; gap: 8px;">
+  <div class="row" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 6px 10px; gap: 8px; margin-bottom: 12px; align-items: center;">
     <input
       type="search"
       class="input mono"
       placeholder="Search Hugging Face models (e.g. whisper, zipformer)..."
       bind:value={searchQuery}
       onkeydown={(e) => { if (e.key === "Enter") searchWeb(); }}
-      style="flex: 1; border-radius: 8px; padding: 8px 12px; background: rgba(255,255,255,0.05); color: inherit; border: 1px solid rgba(255,255,255,0.1);"
+      style="flex: 1; border: none; background: transparent; color: inherit; outline: none; font-size: 13px;"
     />
+    {#if searchQuery}
+      <button type="button" class="btn btn-quiet" onclick={() => { searchQuery = ""; webModels = CURATED_WEB_MODELS; }}>Clear</button>
+    {/if}
     <button type="button" class="btn" onclick={searchWeb} disabled={searching}>
       {searching ? "Searching..." : "Search"}
     </button>
@@ -307,8 +392,9 @@
               <button type="button" class="btn" onclick={cancelJob}>Cancel</button>
             {:else if wm.id === active || wm.repoId === active}
               <span class="mono small">Active</span>
-            {:else if installed[wm.id]}
+            {:else if installed[wm.id] || installed[wm.repoId]}
               <button type="button" class="btn" onclick={() => setActive(wm.id)}>Set active</button>
+              <button type="button" class="btn btn-quiet" onclick={() => removeModel(wm.id)}>Remove</button>
             {:else}
               <button
                 type="button"

@@ -783,6 +783,540 @@ pub async fn insert_text(text: &str, terminal: bool) -> InsertOutcome {
     }
 }
 
+/// US-QWERTY Linux kernel evdev `(keycode, shift)` mapping for printable ASCII.
+pub fn ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
+    let pair = match ch {
+        'a' => (30, false),
+        'b' => (48, false),
+        'c' => (46, false),
+        'd' => (32, false),
+        'e' => (18, false),
+        'f' => (33, false),
+        'g' => (34, false),
+        'h' => (35, false),
+        'i' => (23, false),
+        'j' => (36, false),
+        'k' => (37, false),
+        'l' => (38, false),
+        'm' => (50, false),
+        'n' => (49, false),
+        'o' => (24, false),
+        'p' => (25, false),
+        'q' => (16, false),
+        'r' => (19, false),
+        's' => (31, false),
+        't' => (20, false),
+        'u' => (22, false),
+        'v' => (47, false),
+        'w' => (17, false),
+        'x' => (45, false),
+        'y' => (21, false),
+        'z' => (44, false),
+        'A' => (30, true),
+        'B' => (48, true),
+        'C' => (46, true),
+        'D' => (32, true),
+        'E' => (18, true),
+        'F' => (33, true),
+        'G' => (34, true),
+        'H' => (35, true),
+        'I' => (23, true),
+        'J' => (36, true),
+        'K' => (37, true),
+        'L' => (38, true),
+        'M' => (50, true),
+        'N' => (49, true),
+        'O' => (24, true),
+        'P' => (25, true),
+        'Q' => (16, true),
+        'R' => (19, true),
+        'S' => (31, true),
+        'T' => (20, true),
+        'U' => (22, true),
+        'V' => (47, true),
+        'W' => (17, true),
+        'X' => (45, true),
+        'Y' => (21, true),
+        'Z' => (44, true),
+        '1' => (2, false),
+        '!' => (2, true),
+        '2' => (3, false),
+        '@' => (3, true),
+        '3' => (4, false),
+        '#' => (4, true),
+        '4' => (5, false),
+        '$' => (5, true),
+        '5' => (6, false),
+        '%' => (6, true),
+        '6' => (7, false),
+        '^' => (7, true),
+        '7' => (8, false),
+        '&' => (8, true),
+        '8' => (9, false),
+        '*' => (9, true),
+        '9' => (10, false),
+        '(' => (10, true),
+        '0' => (11, false),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '\t' => (15, false),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        '\n' => (28, false),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        ' ' => (57, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+enum EiBatchCmd {
+    Keys {
+        events: Vec<(u32, bool)>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Close,
+}
+
+struct EiPersistentSender {
+    tx: std::sync::mpsc::Sender<EiBatchCmd>,
+}
+
+impl EiPersistentSender {
+    fn spawn(stream: UnixStream) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<EiBatchCmd>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+        thread::Builder::new()
+            .name("narad-ei-stream".into())
+            .spawn(move || {
+                let res = Self::worker_loop(stream, rx, ready_tx);
+                if let Err(err) = res {
+                    warn!(error = %err, "persistent libei worker exited");
+                }
+            })
+            .context("spawn persistent libei worker")?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(Self { tx }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow!("timed out waiting for persistent libei keyboard")),
+        }
+    }
+
+    fn worker_loop(
+        stream: UnixStream,
+        rx: std::sync::mpsc::Receiver<EiBatchCmd>,
+        ready_tx: std::sync::mpsc::Sender<Result<()>>,
+    ) -> Result<()> {
+        struct DeviceData {
+            keyboard: Option<ei::Keyboard>,
+        }
+
+        let context = ei::Context::new(stream).context("ei::Context")?;
+        let _ = context.handshake();
+        context.flush()?;
+        let handshake = match ei_handshake_blocking(&context, "naradd", ei::handshake::ContextType::Sender) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ready_tx.send(Err(anyhow!("libei handshake: {e}")));
+                return Err(anyhow!("libei handshake: {e}"));
+            }
+        };
+
+        let mut last_serial = handshake.serial;
+        let mut sequence = 0u32;
+        let mut keyboard_masks: HashMap<ei::Seat, u64> = HashMap::new();
+        let mut devices: HashMap<ei::Device, DeviceData> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        let mut active_device: Option<ei::Device> = None;
+        let mut active_kb: Option<ei::Keyboard> = None;
+
+        while Instant::now() < deadline && active_kb.is_none() {
+            thread::sleep(Duration::from_millis(5));
+            context.read()?;
+            while let Some(result) = context.pending_event() {
+                let event = match result {
+                    PendingRequestResult::Request(request) => request,
+                    PendingRequestResult::ParseError(err) => {
+                        let _ = ready_tx.send(Err(anyhow!("libei parse: {err}")));
+                        bail!("libei parse: {err}");
+                    }
+                    PendingRequestResult::InvalidObject(_) => continue,
+                };
+                match event {
+                    ei::Event::Connection(_c, request) => {
+                        if let ei::connection::Event::Ping { ping } = request {
+                            ping.done(0);
+                        }
+                    }
+                    ei::Event::Seat(seat, request) => match request {
+                        ei::seat::Event::Capability { mask, interface } => {
+                            if interface == ei::Keyboard::NAME {
+                                keyboard_masks.insert(seat, mask);
+                            }
+                        }
+                        ei::seat::Event::Done => {
+                            if let Some(mask) = keyboard_masks.remove(&seat) {
+                                seat.bind(mask);
+                            }
+                        }
+                        ei::seat::Event::Device { device } => {
+                            devices.insert(device, DeviceData { keyboard: None });
+                        }
+                        _ => {}
+                    },
+                    ei::Event::Device(device, request) => match request {
+                        ei::device::Event::Interface { object } => {
+                            if let Some(data) = devices.get_mut(&device) {
+                                if object.interface() == ei::Keyboard::NAME {
+                                    data.keyboard = object.clone().downcast();
+                                }
+                            }
+                        }
+                        ei::device::Event::Done => {
+                            if let Some(data) = devices.get(&device) {
+                                if let Some(ref kb) = data.keyboard {
+                                    device.start_emulating(sequence, last_serial);
+                                    sequence = sequence.wrapping_add(1);
+                                    active_device = Some(device.clone());
+                                    active_kb = Some(kb.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        ei::device::Event::Resumed { serial } => last_serial = serial,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            context.flush()?;
+        }
+
+        let (Some(device), Some(kb)) = (active_device, active_kb) else {
+            let _ = ready_tx.send(Err(anyhow!("no libei keyboard bound")));
+            return Err(anyhow!("no libei keyboard bound"));
+        };
+        let _ = ready_tx.send(Ok(()));
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                EiBatchCmd::Keys { events, reply } => {
+                    let res = (|| -> Result<()> {
+                        for chunk in events.chunks(40) {
+                            for &(code, down) in chunk {
+                                let state = if down {
+                                    ei::keyboard::KeyState::Press
+                                } else {
+                                    ei::keyboard::KeyState::Released
+                                };
+                                kb.key(code, state);
+                            }
+                            device.frame(last_serial, 0);
+                            context.flush()?;
+                            if events.len() > 40 {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    let _ = reply.send(res);
+                }
+                EiBatchCmd::Close => break,
+            }
+        }
+
+        device.stop_emulating(last_serial);
+        let _ = context.flush();
+        Ok(())
+    }
+
+    async fn send_keys(&self, events: Vec<(u32, bool)>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(EiBatchCmd::Keys {
+                events,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("libei worker channel closed"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("libei worker dropped reply"))??;
+        Ok(())
+    }
+}
+
+impl Drop for EiPersistentSender {
+    fn drop(&mut self) {
+        let _ = self.tx.send(EiBatchCmd::Close);
+    }
+}
+
+/// Persistent session for low-latency live word streaming and span replacement in non-IBus windows.
+pub struct StreamingTypingSession {
+    remote: Option<RemoteDesktop>,
+    session: Option<ashpd::desktop::Session<RemoteDesktop>>,
+    clipboard: Option<Clipboard>,
+    ei_sender: Option<EiPersistentSender>,
+    prior_clipboard: Option<String>,
+    touched_clipboard: bool,
+    connect_failed: bool,
+}
+
+impl Default for StreamingTypingSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingTypingSession {
+    pub fn new() -> Self {
+        Self {
+            remote: None,
+            session: None,
+            clipboard: None,
+            ei_sender: None,
+            prior_clipboard: None,
+            touched_clipboard: false,
+            connect_failed: false,
+        }
+    }
+
+    fn build_ascii_key_events(text: &str) -> Option<Vec<(u32, bool)>> {
+        let mut events = Vec::with_capacity(text.len() * 4);
+        let mut shift_held = false;
+        for ch in text.chars() {
+            let (code, need_shift) = ascii_to_evdev(ch)?;
+            if need_shift && !shift_held {
+                events.push((EI_SHIFT, true));
+                shift_held = true;
+            } else if !need_shift && shift_held {
+                events.push((EI_SHIFT, false));
+                shift_held = false;
+            }
+            events.push((code, true));
+            events.push((code, false));
+        }
+        if shift_held {
+            events.push((EI_SHIFT, false));
+        }
+        Some(events)
+    }
+
+    async fn ensure_connected(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        if self.connect_failed {
+            bail!("RemoteDesktop session previously failed for this utterance");
+        }
+        let res = match open_remote_desktop_session(false).await {
+            Ok((r, s, true)) => Ok((r, s)),
+            Ok((_, _, false)) => {
+                let _ = clear_restore_token();
+                match open_remote_desktop_session(true).await {
+                    Ok((r, s, _)) => Ok((r, s)),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let (remote, session) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.connect_failed = true;
+                return Err(e);
+            }
+        };
+        if let Ok(fd) = remote
+            .connect_to_eis(&session, ConnectToEISOptions::default())
+            .await
+        {
+            let stream = UnixStream::from(OwnedFd::from(fd));
+            if let Ok(sender) = EiPersistentSender::spawn(stream) {
+                self.ei_sender = Some(sender);
+            }
+        }
+        self.clipboard = Clipboard::new().await.ok();
+        self.remote = Some(remote);
+        self.session = Some(session);
+        Ok(())
+    }
+
+    async fn send_keys_fast(&mut self, events: Vec<(u32, bool)>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ensure_connected().await?;
+        if let Some(ref sender) = self.ei_sender {
+            if sender.send_keys(events.clone()).await.is_ok() {
+                return Ok(());
+            }
+        }
+        let Some(remote) = self.remote.as_ref() else {
+            bail!("no RemoteDesktop handle");
+        };
+        let Some(session) = self.session.as_ref() else {
+            bail!("no RemoteDesktop session");
+        };
+        for (code, down) in events {
+            let st = if down { KeyState::Pressed } else { KeyState::Released };
+            portal_key(remote, session, code as i32, st).await?;
+        }
+        Ok(())
+    }
+
+    async fn paste_chunk(&mut self, text: &str, terminal: bool) -> Result<()> {
+        self.ensure_connected().await?;
+        if !self.touched_clipboard {
+            if let (Some(cb), Some(sess)) = (self.clipboard.as_ref(), self.session.as_ref()) {
+                self.prior_clipboard = snapshot_clipboard(cb, sess).await;
+            } else {
+                self.prior_clipboard = snapshot_clipboard_wl();
+            }
+            self.touched_clipboard = true;
+        }
+        let _ = copy_via_wl_copy(text);
+        if let (Some(cb), Some(sess)) = (self.clipboard.as_ref(), self.session.as_ref()) {
+            let _ = advertise_clipboard(cb, sess, text).await;
+        }
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let mut chord = Vec::with_capacity(6);
+        if terminal {
+            chord.push((EI_SHIFT, true));
+        }
+        chord.push((EI_CTRL, true));
+        chord.push((EI_V, true));
+        chord.push((EI_V, false));
+        chord.push((EI_CTRL, false));
+        if terminal {
+            chord.push((EI_SHIFT, false));
+        }
+        self.send_keys_fast(chord).await
+    }
+
+    /// Emit incremental live text directly into the focused cursor without waiting for Stop.
+    pub async fn emit_text(&mut self, text: &str, terminal: bool) -> InsertOutcome {
+        if text.is_empty() {
+            return InsertOutcome::Inserted;
+        }
+        if let Ok(log) = TEST_INSERT_LOG.try_with(|log| log.clone()) {
+            log.lock().expect("test insert").push(text.to_string());
+            let _ = TEST_INSERT_TERMINAL.try_with(|flags| {
+                flags.lock().expect("test paste chords").push(terminal);
+            });
+            return InsertOutcome::Inserted;
+        }
+
+        if let Some(events) = Self::build_ascii_key_events(text) {
+            match self.send_keys_fast(events).await {
+                Ok(()) => {
+                    if let Ok(mut lock) = LAST_INSERTED_TEXT.write() {
+                        *lock = Some(text.to_string());
+                    }
+                    return InsertOutcome::Inserted;
+                }
+                Err(err) => {
+                    warn!(error = %err, "live libei ascii typing failed; falling back to paste");
+                }
+            }
+        }
+
+        match self.paste_chunk(text, terminal).await {
+            Ok(()) => {
+                if let Ok(mut lock) = LAST_INSERTED_TEXT.write() {
+                    *lock = Some(text.to_string());
+                }
+                InsertOutcome::Inserted
+            }
+            Err(err) => {
+                warn!(error = %err, "live chunk paste failed; keeping text on clipboard");
+                let _ = copy_via_wl_copy(text);
+                InsertOutcome::Copied
+            }
+        }
+    }
+
+    /// Delete `backspaces` scalars and emit `new_text` cleanly (used by Stop extensions).
+    pub async fn replace_span(
+        &mut self,
+        backspaces: usize,
+        new_text: &str,
+        terminal: bool,
+    ) -> InsertOutcome {
+        if let Ok(log) = TEST_INSERT_LOG.try_with(|log| log.clone()) {
+            if backspaces > 0 {
+                log.lock()
+                    .expect("test insert")
+                    .push(format!("<<BS:{backspaces}>>"));
+            }
+            if !new_text.is_empty() {
+                log.lock().expect("test insert").push(new_text.to_string());
+            }
+            return InsertOutcome::Inserted;
+        }
+
+        if backspaces > 0 {
+            let mut events = Vec::with_capacity(backspaces * 2);
+            for _ in 0..backspaces {
+                events.push((EI_BACKSPACE, true));
+                events.push((EI_BACKSPACE, false));
+            }
+            if let Err(err) = self.send_keys_fast(events).await {
+                warn!(error = %err, backspaces, "replace_span backspace failed");
+                let _ = copy_via_wl_copy(new_text);
+                return InsertOutcome::Copied;
+            }
+        }
+        self.emit_text(new_text, terminal).await
+    }
+
+    /// Close persistent EIS handle and restore user clipboard once if any chunk pasted via clipboard.
+    pub async fn finish(mut self) {
+        self.ei_sender.take();
+        if self.touched_clipboard {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            match &self.prior_clipboard {
+                Some(prev) => {
+                    let _ = restore_clipboard_text(prev);
+                }
+                None => {
+                    let _ = clear_clipboard_wl();
+                }
+            }
+            if let Ok(mut g) = ACTIVE_PORTAL_TEXT.write() {
+                *g = None;
+            }
+        }
+        if let Some(session) = self.session.take() {
+            let _ = session.close().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,5 +1395,59 @@ mod tests {
         assert_ne!(EI_CTRL, 21, "EI_CTRL must not map to KEY_Y (21)");
         assert_ne!(EI_V, 39, "EI_V must not map to KEY_SEMICOLON (39)");
         assert_ne!(EI_BACKSPACE, 6, "EI_BACKSPACE must not map to KEY_5 (6)");
+    }
+
+    #[test]
+    fn ascii_to_evdev_covers_printable_ascii_and_rejects_unicode() {
+        for ch in ' '..='~' {
+            assert!(
+                ascii_to_evdev(ch).is_some(),
+                "missing evdev mapping for '{ch}'"
+            );
+        }
+        assert_eq!(ascii_to_evdev('a'), Some((30, false)));
+        assert_eq!(ascii_to_evdev('A'), Some((30, true)));
+        assert_eq!(ascii_to_evdev(' '), Some((57, false)));
+        assert_eq!(ascii_to_evdev('\n'), Some((28, false)));
+        assert_eq!(ascii_to_evdev('é'), None);
+        assert_eq!(ascii_to_evdev('₹'), None);
+
+        let events = StreamingTypingSession::build_ascii_key_events("Hi!").expect("ascii");
+        // Shift down, H press/release, Shift up, i press/release, Shift down, ! press/release, Shift up
+        assert_eq!(events[0], (EI_SHIFT, true));
+        assert_eq!(*events.last().unwrap(), (EI_SHIFT, false));
+        assert!(StreamingTypingSession::build_ascii_key_events("café").is_none());
+    }
+
+    #[tokio::test]
+    async fn streaming_typing_session_emits_and_replaces_spans_in_test_harness() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        with_test_inserts(Arc::clone(&log), async {
+            let mut session = StreamingTypingSession::new();
+            assert_eq!(
+                session.emit_text("hello ", false).await,
+                InsertOutcome::Inserted
+            );
+            assert_eq!(
+                session.emit_text("world", false).await,
+                InsertOutcome::Inserted
+            );
+            assert_eq!(
+                session.replace_span(11, "HELLO WORLD!", false).await,
+                InsertOutcome::Inserted
+            );
+            session.finish().await;
+        })
+        .await;
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "hello ".to_string(),
+                "world".to_string(),
+                "<<BS:11>>".to_string(),
+                "HELLO WORLD!".to_string(),
+            ]
+        );
     }
 }

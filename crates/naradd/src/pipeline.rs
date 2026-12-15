@@ -1642,8 +1642,11 @@ impl PipelineHandle {
 
         audio::play_cue("start", self.inner.config.audio.sounds_enabled);
 
-        let capture = CaptureHandle::start(&self.inner.config.audio.input_target)
-            .map_err(|e| e.to_string())?;
+        let capture = CaptureHandle::start_with_denoise(
+            &self.inner.config.audio.input_target,
+            self.inner.config.audio.noise_suppression,
+        )
+        .map_err(|e| e.to_string())?;
         let rms_bits = capture.rms_bits.clone();
 
         let listen_gen = {
@@ -2425,6 +2428,7 @@ impl PipelineHandle {
             .map(|st| !st.clausal_commits.is_empty())
             .unwrap_or(false);
 
+        let denoised_live = capture.as_ref().map(|c| c.denoised_live()).unwrap_or(false);
         let (raw_samples, device_rate) = match capture {
             Some(c) => c.stop().map_err(|e| e.to_string())?,
             None => {
@@ -2452,8 +2456,11 @@ impl PipelineHandle {
             .min(u32::MAX);
 
         let samples_16k = audio::resample_to_16k(&raw_samples, device_rate);
-        // Off: same 16 kHz buffer, no denoise pass (FR-AUD-5).
-        let samples_16k = denoise::apply(samples_16k, self.inner.config.audio.noise_suppression);
+        // Off (or already applied live in read_pcm_loop): avoid double-denoising (FR-AUD-5).
+        let samples_16k = denoise::apply(
+            samples_16k,
+            self.inner.config.audio.noise_suppression && !denoised_live,
+        );
 
         let retained_samples = self
             .inner

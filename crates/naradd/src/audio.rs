@@ -181,15 +181,21 @@ pub struct CaptureHandle {
     /// Reinterpret bits of f32 RMS for Level signal.
     pub rms_bits: Arc<AtomicU32>,
     sample_rate: i32,
+    denoised_live: bool,
     child: Child,
     reader: Option<JoinHandle<()>>,
 }
 
 impl CaptureHandle {
-    /// Spawn `pw-record` for mono f32 @ 16 kHz raw PCM on stdout.
+    /// Spawn `pw-record` for mono f32 @ 16 kHz raw PCM on stdout without live denoise.
     ///
     /// An empty `input_target` omits `--target` so PipeWire uses the default source (FR-AUD-4).
     pub fn start(input_target: &str) -> Result<Self> {
+        Self::start_with_denoise(input_target, false)
+    }
+
+    /// Spawn `pw-record` and optionally run live stateful HPF + RNNoise in the capture loop.
+    pub fn start_with_denoise(input_target: &str, noise_suppression: bool) -> Result<Self> {
         let sample_rate = TARGET_SAMPLE_RATE;
         let args = pw_record_args(sample_rate, input_target);
         let mut child = Command::new("pw-record")
@@ -212,17 +218,24 @@ impl CaptureHandle {
         let stop_c = stop.clone();
         let samples_c = samples.clone();
         let rms_c = rms_bits.clone();
-        let reader = thread::spawn(move || read_pcm_loop(stdout, stop_c, samples_c, rms_c));
+        let reader = thread::spawn(move || {
+            read_pcm_loop(stdout, stop_c, samples_c, rms_c, noise_suppression)
+        });
 
-        info!(sample_rate, "mic open (pw-record)");
+        info!(sample_rate, noise_suppression, "mic open (pw-record)");
         Ok(Self {
             stop,
             samples,
             rms_bits,
             sample_rate,
+            denoised_live: noise_suppression,
             child,
             reader: Some(reader),
         })
+    }
+
+    pub fn denoised_live(&self) -> bool {
+        self.denoised_live
     }
 
     #[allow(dead_code)]
@@ -287,6 +300,7 @@ impl CaptureHandle {
             samples: Arc::new(Mutex::new(samples)),
             rms_bits: Arc::new(AtomicU32::new(0f32.to_bits())),
             sample_rate: TARGET_SAMPLE_RATE,
+            denoised_live: false,
             child,
             reader: None,
         }
@@ -351,7 +365,9 @@ fn read_pcm_loop(
     stop: Arc<AtomicBool>,
     samples: Arc<Mutex<Vec<f32>>>,
     rms_bits: Arc<AtomicU32>,
+    noise_suppression: bool,
 ) {
+    let mut denoiser = noise_suppression.then(crate::denoise::StreamingDenoiser::new);
     let mut buf = [0u8; 4096];
     loop {
         match stdout.read(&mut buf) {
@@ -361,14 +377,21 @@ fn read_pcm_loop(
                 if usable == 0 {
                     continue;
                 }
-                let mut chunk = Vec::with_capacity(usable / 4);
+                let mut raw = Vec::with_capacity(usable / 4);
                 for w in buf[..usable].chunks_exact(4) {
-                    chunk.push(f32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                    raw.push(f32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                 }
-                let rms = rms_of(&chunk);
+                let out = match denoiser.as_mut() {
+                    Some(d) => d.process_chunk(&raw),
+                    None => raw,
+                };
+                if out.is_empty() {
+                    continue;
+                }
+                let rms = rms_of(&out);
                 rms_bits.store(rms.to_bits(), Ordering::Relaxed);
                 if let Ok(mut guard) = samples.lock() {
-                    guard.extend_from_slice(&chunk);
+                    guard.extend_from_slice(&out);
                 }
             }
             Err(err) => {
@@ -376,6 +399,14 @@ fn read_pcm_loop(
                     warn!(error = %err, "pw-record read");
                 }
                 break;
+            }
+        }
+    }
+    if let Some(ref mut d) = denoiser {
+        let tail = d.flush();
+        if !tail.is_empty() {
+            if let Ok(mut guard) = samples.lock() {
+                guard.extend_from_slice(&tail);
             }
         }
     }

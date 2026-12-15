@@ -11,7 +11,7 @@
 //! `Export` and `DeleteAll` are included (FR-HIS-6).
 //! `Stats` is included (FR-HIS-8).
 
-use crate::types::{HistoryEntry, HistoryStats, ModelInfo};
+use crate::types::{HistoryEntry, HistoryStats, ModelInfo, ModelTelemetry};
 use zbus::proxy;
 
 /// Phase 1 D-Bus interface for the Narad daemon (ARCHITECTURE §6).
@@ -153,6 +153,9 @@ pub trait Daemon {
 
     /// Benchmark decode latency of an installed model (returns warm_decode_ms and rtf).
     async fn benchmark(&self, model_id: &str) -> zbus::Result<(f64, f64)>;
+
+    /// Live speed and memory telemetry for the active speech model.
+    async fn get_model_telemetry(&self) -> zbus::Result<ModelTelemetry>;
 
     /// Current active ASR engine identifier.
     #[zbus(property)]

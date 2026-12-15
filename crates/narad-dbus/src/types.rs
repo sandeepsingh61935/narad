@@ -72,3 +72,20 @@ pub struct ModelInfo {
     pub size_bytes: u64,
     pub is_active: bool,
 }
+
+/// Real measured runtime speed and memory telemetry for the active ASR model (FR-MDL-4, NFR-T-4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct ModelTelemetry {
+    pub model_id: String,
+    pub model_loaded: bool,
+    pub architecture: String,
+    pub last_decode_ms: f64,
+    pub last_audio_ms: f64,
+    pub rtf: f64,
+    pub rss_mb: f64,
+    pub peak_rss_mb: f64,
+    pub threads: u32,
+    pub measurements: u64,
+    pub measured_at_ms: i64,
+}
+

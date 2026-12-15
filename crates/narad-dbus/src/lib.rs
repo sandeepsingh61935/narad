@@ -25,7 +25,7 @@ pub mod types;
 /// The `#[zbus::proxy]` definition in [`daemon_iface`] uses an internal trait name `Daemon`;
 /// zbus expands it into this type (the trait itself is not exported).
 pub use daemon_iface::DaemonProxy;
-pub use types::{HistoryEntry, HistoryStats, ModelInfo, SessionState};
+pub use types::{HistoryEntry, HistoryStats, ModelInfo, ModelTelemetry, SessionState};
 
 #[cfg(test)]
 mod tests {
@@ -230,6 +230,7 @@ mod tests {
             let _ = proxy.list_models().await;
             let _ = proxy.set_active_model("asr", "parakeet-ctc-110m-int8").await;
             let _ = proxy.benchmark("parakeet-ctc-110m-int8").await;
+            let _ = proxy.get_model_telemetry().await;
             let _ = proxy.active_engine().await;
         }
         let _ = assert_sig;

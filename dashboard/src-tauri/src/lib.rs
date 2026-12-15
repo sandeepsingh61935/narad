@@ -249,12 +249,68 @@ fn get_models_asr_dir() -> Option<std::path::PathBuf> {
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct DashboardModelInfo {
+    pub id: String,
+    pub name: String,
+    pub architecture: String,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}
+
+impl From<ModelInfo> for DashboardModelInfo {
+    fn from(m: ModelInfo) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            architecture: m.architecture,
+            size_bytes: m.size_bytes,
+            is_active: m.is_active,
+        }
+    }
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardModelTelemetry {
+    pub model_id: String,
+    pub model_loaded: bool,
+    pub architecture: String,
+    pub last_decode_ms: f64,
+    pub last_audio_ms: f64,
+    pub rtf: f64,
+    pub rss_mb: f64,
+    pub peak_rss_mb: f64,
+    pub threads: u32,
+    pub measurements: u64,
+    pub measured_at_ms: i64,
+}
+
+impl From<ModelTelemetry> for DashboardModelTelemetry {
+    fn from(t: ModelTelemetry) -> Self {
+        Self {
+            model_id: t.model_id,
+            model_loaded: t.model_loaded,
+            architecture: t.architecture,
+            last_decode_ms: t.last_decode_ms,
+            last_audio_ms: t.last_audio_ms,
+            rtf: t.rtf,
+            rss_mb: t.rss_mb,
+            peak_rss_mb: t.peak_rss_mb,
+            threads: t.threads,
+            measurements: t.measurements,
+            measured_at_ms: t.measured_at_ms,
+        }
+    }
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonModelStatus {
     pub daemon_online: bool,
     pub active_model_id: String,
     pub active_model_loaded: bool,
-    pub models: Vec<ModelInfo>,
-    pub telemetry: Option<ModelTelemetry>,
+    pub models: Vec<DashboardModelInfo>,
+    pub telemetry: Option<DashboardModelTelemetry>,
     pub partial_downloads: Vec<PartialDownloadInfo>,
 }
 
@@ -274,13 +330,13 @@ async fn get_daemon_model_status() -> Result<DaemonModelStatus, String> {
         let tel_res = proxy.get_model_telemetry().await;
 
         if let (Ok(active_id), Ok(models)) = (active_res, models_res) {
-            let telemetry = tel_res.ok();
+            let telemetry = tel_res.ok().map(DashboardModelTelemetry::from);
             let loaded = telemetry.as_ref().map(|t| t.model_loaded).unwrap_or(true);
             return Ok(DaemonModelStatus {
                 daemon_online: true,
                 active_model_id: active_id,
                 active_model_loaded: loaded,
-                models,
+                models: models.into_iter().map(DashboardModelInfo::from).collect(),
                 telemetry,
                 partial_downloads: partials,
             });
@@ -304,7 +360,7 @@ async fn get_daemon_model_status() -> Result<DaemonModelStatus, String> {
                     continue;
                 }
                 let size_bytes = dir_onnx_bytes(&path);
-                models.push(ModelInfo {
+                models.push(DashboardModelInfo {
                     id: name.clone(),
                     name: name.clone(),
                     architecture: "Local Model".into(),
@@ -326,7 +382,7 @@ async fn get_daemon_model_status() -> Result<DaemonModelStatus, String> {
 }
 
 #[tauri::command]
-async fn measure_active_model() -> Result<ModelTelemetry, String> {
+async fn measure_active_model() -> Result<DashboardModelTelemetry, String> {
     let proxy = daemon_proxy().await?;
     let active_id = proxy
         .active_engine()
@@ -336,10 +392,11 @@ async fn measure_active_model() -> Result<ModelTelemetry, String> {
         .benchmark(&active_id)
         .await
         .map_err(|e| format!("Benchmark: {e}"))?;
-    proxy
+    let tel = proxy
         .get_model_telemetry()
         .await
-        .map_err(|e| format!("GetModelTelemetry: {e}"))
+        .map_err(|e| format!("GetModelTelemetry: {e}"))?;
+    Ok(DashboardModelTelemetry::from(tel))
 }
 
 fn dir_has_valid_onnx(dir: &std::path::Path) -> bool {
@@ -621,4 +678,45 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_and_model_info_serialize_as_camel_case() {
+        let info = DashboardModelInfo::from(ModelInfo {
+            id: "tiny".into(),
+            name: "tiny".into(),
+            architecture: "Whisper".into(),
+            size_bytes: 123_456,
+            is_active: true,
+        });
+        let info_json = serde_json::to_value(&info).unwrap();
+        assert_eq!(info_json["sizeBytes"], 123_456);
+        assert_eq!(info_json["isActive"], true);
+
+        let tel = DashboardModelTelemetry::from(ModelTelemetry {
+            model_id: "parakeet-ctc-110m-int8".into(),
+            model_loaded: true,
+            architecture: "Parakeet CTC".into(),
+            last_decode_ms: 142.5,
+            last_audio_ms: 2300.0,
+            rtf: 0.062,
+            rss_mb: 280.4,
+            peak_rss_mb: 312.0,
+            threads: 4,
+            measurements: 3,
+            measured_at_ms: 1_700_000_000,
+        });
+        let tel_json = serde_json::to_value(&tel).unwrap();
+        assert_eq!(tel_json["modelId"], "parakeet-ctc-110m-int8");
+        assert_eq!(tel_json["modelLoaded"], true);
+        assert_eq!(tel_json["lastDecodeMs"], 142.5);
+        assert_eq!(tel_json["lastAudioMs"], 2300.0);
+        assert_eq!(tel_json["rssMb"], 280.4);
+        assert_eq!(tel_json["peakRssMb"], 312.0);
+        assert_eq!(tel_json["measuredAtMs"], 1_700_000_000);
+    }
 }

@@ -565,7 +565,12 @@
     try {
       const res = await invoke<ModelTelemetry>("measure_active_model");
       telemetry = res;
-      toast(`Measured ${res.modelId}: ${Math.round(res.lastDecodeMs)} ms (${res.rtf.toFixed(3)}x RTF)`);
+      if (cachedStatus) {
+        cachedStatus = { ...cachedStatus, telemetry: res };
+      }
+      const ms = Number.isFinite(res.lastDecodeMs) ? `${Math.round(res.lastDecodeMs)} ms` : "measured";
+      const rtf = Number.isFinite(res.rtf) ? ` (${res.rtf.toFixed(3)}x RTF)` : "";
+      toast(`Measured ${res.modelId}: ${ms}${rtf}`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       toast(`Measurement failed: ${msg}`);
@@ -784,25 +789,29 @@
     {/if}
   </div>
 
-  <!-- 2. Performance & Resource Telemetry (explains Speed & Memory clearly with real measurements) -->
+  <!-- 2. Performance & Resource Telemetry -->
   <h2 class="group-label section-gap">Speed &amp; memory during transcription</h2>
   <p class="small muted section-hint">
-    Real hardware telemetry for <span class="mono">{active}</span>. Helps you pick between ultra-fast responsiveness (low RTF) and higher accuracy models.
+    Live hardware measurements for <span class="mono">{active}</span>. Lower RTF gives faster dictation; lower RAM leaves more memory for other apps.
   </p>
   <div class="group telemetry-grid" data-od-id="model-bench">
     <div class="row telemetry-row">
       <div class="row-main">
         <div class="row-title">
           Speed
-          {#if telemetry && telemetry.measurements > 0}
+          {#if telemetry && telemetry.measurements > 0 && Number.isFinite(telemetry.rtf)}
             <span class="badge badge-neutral">{speedRatingLabel(telemetry.rtf)}</span>
           {/if}
         </div>
         <div class="row-sub">
-          {#if telemetry && telemetry.measurements > 0}
+          {#if telemetry && telemetry.measurements > 0 && Number.isFinite(telemetry.lastDecodeMs)}
             <span>
               Decode latency: <strong class="mono">{Math.round(telemetry.lastDecodeMs)} ms</strong>
-              for {(telemetry.lastAudioMs / 1000).toFixed(1)}s audio ·
+              {#if Number.isFinite(telemetry.lastAudioMs) && telemetry.lastAudioMs > 0}
+                for {(telemetry.lastAudioMs / 1000).toFixed(1)}s audio ·
+              {:else}
+                ·
+              {/if}
               Real-time factor: <strong class="mono">{telemetry.rtf.toFixed(3)}x</strong>
               {#if telemetry.rtf > 0}
                 ({(1 / telemetry.rtf).toFixed(1)}x faster than real-time)
@@ -814,7 +823,7 @@
         </div>
       </div>
       <span class="mono telemetry-val">
-        {#if telemetry && telemetry.measurements > 0}
+        {#if telemetry && telemetry.measurements > 0 && Number.isFinite(telemetry.lastDecodeMs)}
           {Math.round(telemetry.lastDecodeMs)} ms
         {:else}
           Pending
@@ -826,11 +835,15 @@
       <div class="row-main">
         <div class="row-title">Memory during transcription</div>
         <div class="row-sub">
-          {#if telemetry && telemetry.rssMb > 0}
+          {#if telemetry && Number.isFinite(telemetry.rssMb) && telemetry.rssMb > 0}
             <span>
-              Resident RAM (RSS): <strong class="mono">{Math.round(telemetry.rssMb)} MB</strong> ·
-              Peak RAM: <strong class="mono">{Math.round(telemetry.peakRssMb)} MB</strong> ·
-              Threads: <strong class="mono">{telemetry.threads}</strong>
+              Resident RAM (RSS): <strong class="mono">{Math.round(telemetry.rssMb)} MB</strong>
+              {#if Number.isFinite(telemetry.peakRssMb) && telemetry.peakRssMb > 0}
+                · Peak RAM: <strong class="mono">{Math.round(telemetry.peakRssMb)} MB</strong>
+              {/if}
+              {#if telemetry.threads > 0}
+                · Threads: <strong class="mono">{telemetry.threads}</strong>
+              {/if}
             </span>
           {:else}
             Measured locally from naradd process memory while the engine runs.
@@ -838,7 +851,7 @@
         </div>
       </div>
       <span class="mono telemetry-val">
-        {#if telemetry && telemetry.rssMb > 0}
+        {#if telemetry && Number.isFinite(telemetry.rssMb) && telemetry.rssMb > 0}
           {Math.round(telemetry.rssMb)} MB
         {:else}
           —

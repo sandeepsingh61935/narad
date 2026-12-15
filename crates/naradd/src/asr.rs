@@ -1725,6 +1725,18 @@ impl LocalAgreementTracker {
         self.prev_words.clear();
     }
 
+    /// True if words in the current trailing clause were already committed incrementally.
+    pub fn has_clause_emits(&self) -> bool {
+        !self.committed_words.is_empty()
+    }
+
+    /// Reset entire session state (new dictation utterance).
+    pub fn reset_session(&mut self) {
+        self.committed_words.clear();
+        self.prev_words.clear();
+        self.session_has_emitted = false;
+    }
+
     /// Notify tracker that text was committed externally (e.g. via Tier-2 clause).
     pub fn mark_external_commit(&mut self) {
         self.session_has_emitted = true;

@@ -131,6 +131,7 @@ async fn main() -> Result<()> {
         .context("start D-Bus connection")?;
 
     pipeline.set_connection(conn.clone());
+    pipeline.start_ibus_event_loop();
 
     let ibus_bridge = pipeline.ibus_bridge();
     tokio::spawn(async move {

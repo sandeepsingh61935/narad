@@ -11,12 +11,16 @@ use narad_dbus::{ModelInfo, ModelTelemetry, SessionState, OBJECT_PATH};
 use tracing::{debug, info, trace, warn};
 use zbus::Connection;
 
-use crate::asr::{self, AsrEngine, Tier2ClauseFn, TwoTierAsrEngine};
+use crate::asr::{self, AsrEngine, LocalAgreementTracker, Tier2ClauseFn, TwoTierAsrEngine};
 use crate::audio::{self, CaptureHandle};
-use crate::config::NaradConfig;
+use crate::config::{DictationDeliveryMode, FallbackTypingStrategy, NaradConfig};
 use crate::context;
 use crate::denoise;
-use crate::insert::{self, InsertOutcome};
+use crate::extensions::{
+    ExtensionContext, ExtensionRegistry, LiveChannel, SessionCommitLedger,
+    DEFAULT_EXTENSION_TIMEOUT,
+};
+use crate::insert::{self, InsertOutcome, StreamingTypingSession};
 use crate::ipc::DaemonIpc;
 use crate::wakeword::{WakeWordDetection, WakeWordSpotter};
 
@@ -107,14 +111,19 @@ struct PipelineInner {
     config: NaradConfig,
     state: Mutex<SessionRuntime>,
     store: Mutex<HistoryStore>,
-    asr: Mutex<Option<AsrEngine>>,
+    asr: Mutex<Option<Arc<AsrEngine>>>,
     online_asr: Mutex<Option<crate::asr::OnlineAsrEngine>>,
-    /// Zipformer + Parakeet TDT when both packs are resident (FR-ASR-7).
+    /// Tier-1 streaming engine paired dynamically with active offline Tier-2 (FR-ASR-7).
     two_tier: Mutex<Option<TwoTierAsrEngine>>,
     /// Test/CI injectable Tier-2 clause decoder (takes precedence when set).
     tier2_override: Mutex<Option<Tier2ClauseFn>>,
     ibus_engine: Arc<Mutex<crate::ibus::IbusEngineState>>,
     ibus_bridge: crate::ibus::IbusBridgeHandle,
+    extensions: ExtensionRegistry,
+    active_extension: Mutex<Option<String>>,
+    commit_ledger: Mutex<SessionCommitLedger>,
+    agreement: Mutex<LocalAgreementTracker>,
+    typing_session: tokio::sync::Mutex<Option<StreamingTypingSession>>,
     wake_spotter: Mutex<Option<WakeWordSpotter>>,
     last_activity: Mutex<Instant>,
     conn: OnceLock<Connection>,
@@ -208,38 +217,40 @@ impl PipelineHandle {
         } else {
             None
         };
-        // Skip eager 0.6B Tier-2 load under unit tests (CI); inject via set_tier2_override.
+        let asr_arc = asr.map(Arc::new);
+        let effective_active_model = asr_arc
+            .as_ref()
+            .map(|a| a.model_id.clone())
+            .unwrap_or_else(|| config.models.asr_english.clone());
+
+        // Skip eager Tier-2 pairing under unit tests (CI); inject via set_tier2_override.
         let (online_asr, two_tier) = if cfg!(test) {
             (
                 crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID),
                 None,
             )
-        } else {
-            match (
-                crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID),
-                crate::asr::try_load(crate::asr::DEFAULT_TIER2_ASR_ID).map(Arc::new),
-            ) {
-                (Some(tier1), Some(tier2)) => {
-                    let trie = tier1
-                        .context_trie
-                        .as_ref()
-                        .map(|t| (**t).clone())
-                        .unwrap_or_default();
-                    (None, Some(TwoTierAsrEngine::new(tier1, tier2, trie)))
-                }
-                (Some(tier1), None) => (Some(tier1), None),
+        } else if asr::is_streaming_model_id(&effective_active_model) {
+            let online = crate::asr::try_load_online(&effective_active_model)
+                .or_else(|| crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID));
+            (online, None)
+        } else if config.audio.streaming_live_preview {
+            let tier1 = crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID);
+            let tier2 = asr_arc
+                .as_ref()
+                .map(Arc::clone)
+                .or_else(|| crate::asr::try_load(crate::asr::DEFAULT_TIER2_ASR_ID).map(Arc::new));
+            match (tier1, tier2) {
+                (Some(t1), Some(t2)) => (None, Some(TwoTierAsrEngine::from_engines(t1, t2))),
+                (Some(t1), None) => (Some(t1), None),
                 (None, _) => (None, None),
             }
+        } else {
+            (None, None)
         };
-        let effective_active_model = asr
-            .as_ref()
-            .map(|a| a.model_id.clone())
-            .unwrap_or_else(|| config.models.asr_english.clone());
-        let model_loaded = asr.is_some()
-            || (two_tier.is_some()
-                && (effective_active_model == crate::asr::DEFAULT_TIER2_ASR_ID
-                    || effective_active_model == crate::asr::DEFAULT_ONLINE_ASR_ID))
-            || (online_asr.is_some() && effective_active_model == crate::asr::DEFAULT_ONLINE_ASR_ID);
+
+        let model_loaded = asr_arc.is_some()
+            || two_tier.is_some()
+            || (online_asr.is_some() && asr::is_streaming_model_id(&effective_active_model));
         let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
         let initial_telemetry = ModelTelemetry {
             model_id: effective_active_model.clone(),
@@ -286,12 +297,17 @@ impl PipelineHandle {
                     harvest_title_terms: Vec::new(),
                 }),
                 store: Mutex::new(store),
-                asr: Mutex::new(asr),
+                asr: Mutex::new(asr_arc),
                 online_asr: Mutex::new(online_asr),
                 two_tier: Mutex::new(two_tier),
                 tier2_override: Mutex::new(None),
                 ibus_engine,
                 ibus_bridge,
+                extensions: ExtensionRegistry::new(),
+                active_extension: Mutex::new(None),
+                commit_ledger: Mutex::new(SessionCommitLedger::new()),
+                agreement: Mutex::new(LocalAgreementTracker::new()),
+                typing_session: tokio::sync::Mutex::new(None),
                 wake_spotter: Mutex::new(wake_spotter),
                 last_activity: Mutex::new(Instant::now()),
                 conn: OnceLock::new(),
@@ -514,10 +530,17 @@ impl PipelineHandle {
             ));
         }
 
-        let is_streaming = model_id_clean.contains("streaming")
-            || model_dir.to_string_lossy().contains("streaming");
+        let is_streaming = crate::asr::is_streaming_model_id(model_id_clean)
+            || model_dir.to_string_lossy().to_ascii_lowercase().contains("streaming");
 
         if is_streaming {
+            // Unload heavy offline weights before keeping lightweight streaming engine (~110 MB RSS).
+            if let Ok(mut tt) = self.inner.two_tier.lock() {
+                *tt = None;
+            }
+            if let Ok(mut asr_guard) = self.inner.asr.lock() {
+                *asr_guard = None;
+            }
             let new_online = crate::asr::OnlineAsrEngine::load(model_id_clean)
                 .map_err(|e| format!("failed to load streaming model '{model_id_clean}': {e}"))?;
             let mut online_guard = self
@@ -527,10 +550,46 @@ impl PipelineHandle {
                 .map_err(|e| format!("online_asr lock: {e}"))?;
             *online_guard = Some(new_online);
         } else {
-            let new_engine = crate::asr::AsrEngine::load(model_id_clean)
-                .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?;
-            let mut asr_guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
-            *asr_guard = Some(new_engine);
+            // Preserve warm Zipformer Tier-1 across offline swaps, and drop old offline weights first.
+            let preserved_tier1 = self
+                .inner
+                .two_tier
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take().map(|tt| tt.tier1))
+                .or_else(|| {
+                    self.inner
+                        .online_asr
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                });
+            if let Ok(mut asr_guard) = self.inner.asr.lock() {
+                *asr_guard = None;
+            }
+
+            let new_engine = Arc::new(
+                crate::asr::AsrEngine::load(model_id_clean)
+                    .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?,
+            );
+            {
+                let mut asr_guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
+                *asr_guard = Some(Arc::clone(&new_engine));
+            }
+
+            if self.inner.config.audio.streaming_live_preview {
+                let tier1 = preserved_tier1
+                    .or_else(|| crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID));
+                if let Some(t1) = tier1 {
+                    if let Ok(mut tt) = self.inner.two_tier.lock() {
+                        *tt = Some(TwoTierAsrEngine::from_engines(t1, new_engine));
+                    }
+                }
+            } else if let Some(t1) = preserved_tier1 {
+                if let Ok(mut g) = self.inner.online_asr.lock() {
+                    *g = Some(t1);
+                }
+            }
         }
 
         // Update runtime session state
@@ -732,31 +791,191 @@ impl PipelineHandle {
     /// Cache the focused app id and switch mode to matching profile (FR-CTX-2).
     /// Empty string clears it (`None`).
     pub fn report_focus(&self, app_id: &str) -> Result<(), String> {
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .map_err(|e| format!("state lock: {e}"))?;
-        let norm = normalize_app_id(app_id);
-        if norm != st.focused_app {
-            st.manual_mode_override = false;
-            if let Some(app) = norm.as_deref() {
-                if let Some(prof) = self.inner.config.find_profile(app) {
-                    st.mode = prof.mode.clone();
+        let mut focus_changed_while_listening = false;
+        {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .map_err(|e| format!("state lock: {e}"))?;
+            let norm = normalize_app_id(app_id);
+            if norm != st.focused_app {
+                if st.dbus_state == SessionState::LISTENING {
+                    focus_changed_while_listening = true;
+                }
+                st.manual_mode_override = false;
+                if let Some(app) = norm.as_deref() {
+                    if let Some(prof) = self.inner.config.find_profile(app) {
+                        st.mode = prof.mode.clone();
+                    } else {
+                        st.mode = self.inner.config.general.active_mode.clone();
+                    }
                 } else {
                     st.mode = self.inner.config.general.active_mode.clone();
                 }
-            } else {
-                st.mode = self.inner.config.general.active_mode.clone();
+                st.focused_app = norm;
             }
-            st.focused_app = norm;
         }
-        drop(st);
         let terminal = self.focused_is_terminal();
         if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
             ibus.set_terminal(terminal);
         }
+        if focus_changed_while_listening {
+            self.inner
+                .stream_reset_requested
+                .store(true, Ordering::SeqCst);
+            if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                ledger.on_focus_changed();
+            }
+        }
         Ok(())
+    }
+
+    /// Register a future post-stop transcript extension on the daemon registry.
+    pub fn register_extension(&self, ext: Arc<dyn crate::extensions::TranscriptExtension>) {
+        self.inner.extensions.register(ext);
+    }
+
+    /// Select (or clear) the active post-stop transcript extension ID.
+    pub fn set_active_extension(&self, id: Option<String>) {
+        if let Ok(mut g) = self.inner.active_extension.lock() {
+            *g = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+    }
+
+    pub fn active_extension(&self) -> Option<String> {
+        self.inner
+            .active_extension
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Start background consumer for real IBus D-Bus events (FocusIn/Out, PhysicalKey).
+    pub fn start_ibus_event_loop(&self) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.inner.ibus_bridge.set_event_sender(tx);
+        let handle = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    crate::ibus::IbusHostEvent::FocusOut => {
+                        if handle.is_listening() {
+                            handle
+                                .inner
+                                .stream_reset_requested
+                                .store(true, Ordering::SeqCst);
+                            if let Ok(mut ledger) = handle.inner.commit_ledger.lock() {
+                                ledger.on_focus_changed();
+                            }
+                        }
+                    }
+                    crate::ibus::IbusHostEvent::PhysicalKey { action, .. } => match action {
+                        crate::ibus::PhysicalKeyAction::CommittedPreeditAndPassThrough {
+                            committed_text,
+                        } => {
+                            if let Err(err) = handle.on_dwell_expired(None) {
+                                warn!(error = %err, "dwell end on ibus physical key failed");
+                            }
+                            if let Ok(mut st) = handle.inner.state.lock() {
+                                st.clausal_commits.push(committed_text.clone());
+                            }
+                            if let Ok(mut ledger) = handle.inner.commit_ledger.lock() {
+                                ledger.record_clause(&committed_text);
+                                ledger.record_live_emit(
+                                    &committed_text,
+                                    LiveChannel::IbusCommitted,
+                                );
+                                ledger.on_physical_key_dirty();
+                            }
+                            handle
+                                .inner
+                                .stream_reset_requested
+                                .store(true, Ordering::SeqCst);
+                        }
+                        crate::ibus::PhysicalKeyAction::PassThrough => {
+                            if handle.is_listening() {
+                                if let Ok(mut ledger) = handle.inner.commit_ledger.lock() {
+                                    ledger.on_physical_key_dirty();
+                                }
+                            }
+                        }
+                        crate::ibus::PhysicalKeyAction::WordRewind { .. }
+                        | crate::ibus::PhysicalKeyAction::DiscardedPreedit => {}
+                    },
+                    crate::ibus::IbusHostEvent::FocusIn
+                    | crate::ibus::IbusHostEvent::Capabilities(_)
+                    | crate::ibus::IbusHostEvent::SurroundingText { .. } => {}
+                }
+            }
+        });
+    }
+
+    fn live_preedit_supported(&self) -> bool {
+        self.inner.ibus_bridge.is_focused_with_preedit()
+    }
+
+    fn session_rewrites_full_utterance(&self) -> bool {
+        let ext_id = self.active_extension();
+        self.inner
+            .extensions
+            .rewrites_full_session(ext_id.as_deref())
+    }
+
+    async fn emit_live_preedit(&self, text: &str) {
+        let len_bytes = text.len() as u32;
+        let visible = !text.is_empty();
+        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            if visible {
+                ibus.update_preedit(text, len_bytes, true);
+            } else {
+                ibus.hide_preedit();
+            }
+        }
+        if self.live_preedit_supported() {
+            let char_len = text.chars().count() as u32;
+            match self
+                .inner
+                .ibus_bridge
+                .emit_preedit(text, char_len, visible)
+                .await
+            {
+                Ok(true) => {
+                    if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                        ledger.record_preedit_held(visible);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => warn!(error = %err, "IBus emit_preedit failed"),
+            }
+        }
+    }
+
+    async fn emit_live_typing(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let terminal = self.focused_is_terminal();
+        let outcome = {
+            let mut guard = self.inner.typing_session.lock().await;
+            let session = guard.get_or_insert_with(StreamingTypingSession::new);
+            session.emit_text(text, terminal).await
+        };
+        if matches!(outcome, InsertOutcome::Inserted) {
+            if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                ledger.record_live_emit(text, LiveChannel::LibeiDirect);
+            }
+        }
+    }
+
+    async fn finish_typing_session(&self) {
+        let session = {
+            let mut guard = self.inner.typing_session.lock().await;
+            guard.take()
+        };
+        if let Some(sess) = session {
+            sess.finish().await;
+        }
     }
 
     /// Delegates physical key press handling to the native IBus engine state (ADR-0002).
@@ -844,8 +1063,8 @@ impl PipelineHandle {
             .unwrap_or_default()
     }
 
-    /// Clausal pause auto-commit: cleans clause, commits via IBus and inserter, records into clausal_commits (ADR-0004).
-    pub async fn commit_clause(&self, clause_raw: &str) -> Option<String> {
+    /// Clean and record a finalized clause in session ledger without re-emitting already-typed text.
+    fn record_cleaned_clause(&self, clause_raw: &str) -> Option<(String, bool)> {
         let mode = self
             .inner
             .state
@@ -864,11 +1083,30 @@ impl PipelineHandle {
             .lock()
             .map(|st| !st.clausal_commits.is_empty())
             .unwrap_or(false);
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.clausal_commits.push(raw_clean.clone());
+        }
+        if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+            ledger.record_clause(&raw_clean);
+        }
+        Some((raw_clean, has_prior))
+    }
+
+    /// Clausal pause auto-commit: cleans clause, commits via IBus or persistent libei inserter (ADR-0004).
+    pub async fn commit_clause(&self, clause_raw: &str) -> Option<String> {
+        let (raw_clean, has_prior) = self.record_cleaned_clause(clause_raw)?;
         let for_insert = if has_prior {
             format!(" {raw_clean}")
         } else {
             raw_clean.clone()
         };
+
+        if self.live_preedit_supported() && self.session_rewrites_full_utterance() {
+            let full_draft = self.clausal_commits().join(" ");
+            self.emit_live_preedit(&full_draft).await;
+            return Some(raw_clean);
+        }
+
         // End prior dwell (learn or accept) before CommitText replaces it.
         if let Err(err) = self.on_dwell_expired(None) {
             warn!(error = %err, "prior dwell end before commit_clause failed");
@@ -883,11 +1121,21 @@ impl PipelineHandle {
         if let Some(id) = dwell_id {
             self.schedule_dwell_expiry(id);
         }
-        let terminal = self.focused_is_terminal();
-        insert::insert_text(&committed, terminal).await;
-        if let Ok(mut st) = self.inner.state.lock() {
-            st.clausal_commits.push(raw_clean.clone());
+
+        if self.live_preedit_supported() {
+            match self.inner.ibus_bridge.emit_commit(&committed).await {
+                Ok(true) => {
+                    if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                        ledger.record_live_emit(&committed, LiveChannel::IbusCommitted);
+                    }
+                    return Some(raw_clean);
+                }
+                Ok(false) => {}
+                Err(err) => warn!(error = %err, "IBus emit_commit failed; falling back to libei"),
+            }
         }
+
+        self.emit_live_typing(&committed).await;
         Some(raw_clean)
     }
 
@@ -940,23 +1188,14 @@ impl PipelineHandle {
         {
             return true;
         }
-        let has_two_tier = self
-            .inner
+        if self.inner.config.audio.delivery_mode == DictationDeliveryMode::BatchOnStop {
+            return false;
+        }
+        self.inner
             .two_tier
             .lock()
             .map(|g| g.is_some())
-            .unwrap_or(false);
-        if !has_two_tier {
-            return false;
-        }
-        let active_id = self
-            .inner
-            .state
-            .lock()
-            .map(|st| st.active_model.clone())
-            .unwrap_or_default();
-        active_id == crate::asr::DEFAULT_TIER2_ASR_ID
-            || active_id == crate::asr::DEFAULT_ONLINE_ASR_ID
+            .unwrap_or(false)
     }
 
     /// Install injectable Tier-2 decoder (tests/CI without loading 0.6B).
@@ -977,7 +1216,7 @@ impl PipelineHandle {
         next_cursor: usize,
         _tier1_hypothesis: &str,
     ) -> Option<String> {
-        self.commit_clause_audio_gated(clause_samples, next_cursor, true)
+        self.commit_clause_audio_gated(clause_samples, next_cursor, true, true)
             .await
     }
 
@@ -986,6 +1225,7 @@ impl PipelineHandle {
         clause_samples: &[f32],
         next_cursor: usize,
         require_listening: bool,
+        emit_to_cursor: bool,
     ) -> Option<String> {
         if clause_samples.is_empty() {
             return None;
@@ -1001,7 +1241,11 @@ impl PipelineHandle {
         if require_listening && !self.is_listening() {
             return None;
         }
-        let committed = self.commit_clause(&text).await?;
+        let committed = if emit_to_cursor {
+            self.commit_clause(&text).await?
+        } else {
+            self.record_cleaned_clause(&text).map(|(c, _)| c)?
+        };
         if let Ok(mut st) = self.inner.state.lock() {
             st.clause_start_sample = next_cursor;
         }
@@ -1022,6 +1266,24 @@ impl PipelineHandle {
         next_cursor: usize,
         tier1_hypothesis: &str,
     ) -> Option<String> {
+        self.try_pump_clausal_tier2_commit_with_emit(
+            silence_dur,
+            clause_pcm,
+            next_cursor,
+            tier1_hypothesis,
+            true,
+        )
+        .await
+    }
+
+    async fn try_pump_clausal_tier2_commit_with_emit(
+        &self,
+        silence_dur: Duration,
+        clause_pcm: &[f32],
+        next_cursor: usize,
+        tier1_hypothesis: &str,
+        emit_to_cursor: bool,
+    ) -> Option<String> {
         if !self.is_listening() {
             return None;
         }
@@ -1037,7 +1299,7 @@ impl PipelineHandle {
         if !self.is_listening() {
             return None;
         }
-        self.commit_clause_audio(clause_pcm, next_cursor, tier1_hypothesis)
+        self.commit_clause_audio_gated(clause_pcm, next_cursor, true, emit_to_cursor)
             .await
     }
 
@@ -1349,6 +1611,12 @@ impl PipelineHandle {
             }
             st.clausal_commits.clear();
             st.clause_start_sample = 0;
+            if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                ledger.reset();
+            }
+            if let Ok(mut ag) = self.inner.agreement.lock() {
+                ag.reset_session();
+            }
             if let Some(m) = mode {
                 if !m.is_empty() {
                     if m == "selection" {
@@ -1626,6 +1894,20 @@ impl PipelineHandle {
         stream.decode(asr_guard.as_ref()?.recognizer())
     }
 
+    fn online_stream_is_endpoint(&self, stream: &crate::asr::OnlineAsrStream) -> bool {
+        if let Ok(tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_ref() {
+                return engine.tier1.is_endpoint(stream);
+            }
+        }
+        if let Ok(asr_guard) = self.inner.online_asr.lock() {
+            if let Some(engine) = asr_guard.as_ref() {
+                return engine.is_endpoint(stream);
+            }
+        }
+        false
+    }
+
     fn set_online_context_trie(&self, trie: Arc<crate::asr::ContextBiasingTrie>) {
         if let Ok(mut tt) = self.inner.two_tier.lock() {
             if let Some(engine) = tt.as_mut() {
@@ -1652,7 +1934,7 @@ impl PipelineHandle {
         Some((from_start[..len].to_vec(), start, end))
     }
 
-    /// Pumps audio frames incrementally into OnlineAsrStream and emits PartialTranscript.
+    /// Pumps audio frames incrementally into OnlineAsrStream and emits live cursor pre-edit / typing.
     fn spawn_streaming_pump(&self, listen_gen: u64) {
         let handle = self.clone();
         tokio::spawn(async move {
@@ -1666,6 +1948,9 @@ impl PipelineHandle {
             };
 
             let mut prosody_tracker = audio::ProsodyTracker::new();
+            let live_streaming =
+                handle.inner.config.audio.delivery_mode == DictationDeliveryMode::StreamingLive;
+            let fallback_strategy = handle.inner.config.audio.fallback_typing_strategy;
 
             let initial_mode = handle
                 .inner
@@ -1711,8 +1996,12 @@ impl PipelineHandle {
                 {
                     handle.reset_online_stream(&mut stream);
                     prosody_tracker.reset();
+                    if let Ok(mut ag) = handle.inner.agreement.lock() {
+                        ag.reset_stream();
+                    }
                     current_hypothesis.clear();
                     last_partial.clear();
+                    handle.emit_live_preedit("").await;
                 }
 
                 let current_app = handle
@@ -1759,9 +2048,10 @@ impl PipelineHandle {
                             if partial != last_partial {
                                 last_partial = partial.clone();
                                 handle.emit_partial_transcript(&partial).await;
-                                if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                                    let len = partial.len() as u32;
-                                    ibus.update_preedit(&partial, len, true);
+                                if live_streaming {
+                                    handle
+                                        .emit_streaming_partial_update(&partial, fallback_strategy)
+                                        .await;
                                 }
                             }
                         }
@@ -1776,9 +2066,13 @@ impl PipelineHandle {
                                     current_hypothesis = partial.clone();
                                     last_partial = partial.clone();
                                     handle.emit_partial_transcript(&partial).await;
-                                    if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                                        let len = partial.len() as u32;
-                                        ibus.update_preedit(&partial, len, true);
+                                    if live_streaming {
+                                        handle
+                                            .emit_streaming_partial_update(
+                                                &partial,
+                                                fallback_strategy,
+                                            )
+                                            .await;
                                     }
                                 }
                             }
@@ -1786,12 +2080,17 @@ impl PipelineHandle {
                     }
                 }
 
+                if !live_streaming {
+                    continue;
+                }
+
                 let silence_dur = prosody_tracker.silence_duration();
                 let word_count = current_hypothesis.split_whitespace().count();
                 let has_tier2 = handle.has_tier2_path();
+                let is_endpoint = handle.online_stream_is_endpoint(&stream);
+                let pause_threshold = handle.clausal_pause_threshold();
 
                 // Soft ceiling (ADR-0009): Tier-1 text prune only when Tier-2 absent.
-                // With Tier-2, defer commits to the 350ms clausal PCM path (no sample-aligned cut).
                 let mut sentence_split = None;
                 if PipelineHandle::soft_ceiling_uses_tier1_text(has_tier2) && word_count >= 20 {
                     if let Some(pos) = current_hypothesis.rfind(|c| c == '.' || c == '?') {
@@ -1807,8 +2106,34 @@ impl PipelineHandle {
                 }
 
                 if let Some((completed, subsequent)) = sentence_split {
-                    handle.commit_clause(&completed).await;
-                    // Non-destructive: do not reset the streaming decoder (ADR-0009/0010).
+                    let already_typed = !handle.live_preedit_supported()
+                        && fallback_strategy == FallbackTypingStrategy::LocalAgreement
+                        && handle
+                            .inner
+                            .agreement
+                            .lock()
+                            .map(|g| g.has_clause_emits())
+                            .unwrap_or(false);
+                    if already_typed {
+                        let tail = handle
+                            .inner
+                            .agreement
+                            .lock()
+                            .ok()
+                            .and_then(|mut ag| ag.flush_remaining(Some(&completed)));
+                        if let Some(t) = tail {
+                            handle.emit_live_typing(&t).await;
+                        }
+                        handle.record_cleaned_clause(&completed);
+                        if let Ok(mut ag) = handle.inner.agreement.lock() {
+                            ag.mark_external_commit();
+                        }
+                    } else {
+                        handle.commit_clause(&completed).await;
+                    }
+                    if let Ok(mut st) = handle.inner.state.lock() {
+                        st.clause_start_sample = scanned;
+                    }
                     if subsequent.is_empty() {
                         prosody_tracker.reset();
                         current_hypothesis.clear();
@@ -1816,47 +2141,151 @@ impl PipelineHandle {
                     } else {
                         current_hypothesis = subsequent.clone();
                         last_partial = subsequent.clone();
-                        if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                            ibus.update_preedit(&subsequent, subsequent.len() as u32, true);
-                        }
+                        handle
+                            .emit_streaming_partial_update(&subsequent, fallback_strategy)
+                            .await;
                     }
                 } else if !current_hypothesis.trim().is_empty() {
                     if has_tier2 {
-                        if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
-                            let hyp = current_hypothesis.clone();
-                            match handle
-                                .try_pump_clausal_tier2_commit(silence_dur, &pcm, end, &hyp)
-                                .await
-                            {
-                                Some(_) => {
-                                    handle.reset_online_stream(&mut stream);
-                                    prosody_tracker.reset();
-                                    current_hypothesis.clear();
-                                    last_partial.clear();
+                        if silence_dur >= pause_threshold {
+                            if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
+                                let hyp = current_hypothesis.clone();
+                                let already_typed = !handle.live_preedit_supported()
+                                    && fallback_strategy == FallbackTypingStrategy::LocalAgreement
+                                    && handle
+                                        .inner
+                                        .agreement
+                                        .lock()
+                                        .map(|g| g.has_clause_emits())
+                                        .unwrap_or(false);
+                                if already_typed {
+                                    let tail = handle
+                                        .inner
+                                        .agreement
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut ag| ag.flush_remaining(Some(&hyp)));
+                                    if let Some(t) = tail {
+                                        handle.emit_live_typing(&t).await;
+                                    }
                                 }
-                                None => {
-                                    if silence_dur >= handle.clausal_pause_threshold() {
-                                        warn!(
-                                            "Tier-2 clausal commit failed or skipped; retaining pre-edit and clause cursor"
-                                        );
+                                let commit_res = handle
+                                    .try_pump_clausal_tier2_commit_with_emit(
+                                        silence_dur,
+                                        &pcm,
+                                        end,
+                                        &hyp,
+                                        !already_typed,
+                                    )
+                                    .await;
+                                match commit_res {
+                                    Some(_) => {
+                                        if let Ok(mut ag) = handle.inner.agreement.lock() {
+                                            ag.mark_external_commit();
+                                        }
+                                        handle.reset_online_stream(&mut stream);
+                                        prosody_tracker.reset();
+                                        current_hypothesis.clear();
+                                        last_partial.clear();
+                                    }
+                                    None => {
+                                        if already_typed {
+                                            handle.record_cleaned_clause(&hyp);
+                                            if let Ok(mut st) = handle.inner.state.lock() {
+                                                st.clause_start_sample = end;
+                                            }
+                                            if let Ok(mut ag) = handle.inner.agreement.lock() {
+                                                ag.mark_external_commit();
+                                            }
+                                            handle.reset_online_stream(&mut stream);
+                                            prosody_tracker.reset();
+                                            current_hypothesis.clear();
+                                            last_partial.clear();
+                                        } else {
+                                            warn!(
+                                                "Tier-2 clausal commit failed or skipped; retaining pre-edit and clause cursor"
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                    } else if silence_dur >= handle.clausal_pause_threshold() {
-                        // No Tier-2: keep pre-edit; do not commit Tier-1 as final (FR-ASR-7).
-                        warn!(
-                            "clausal pause without Tier-2; deferring commit until stop/offline path"
-                        );
+                    } else if is_endpoint || silence_dur >= pause_threshold {
+                        // Single-pass streaming commit on endpoint or pause (no offline Tier-2 wait).
+                        let already_typed = !handle.live_preedit_supported()
+                            && fallback_strategy == FallbackTypingStrategy::LocalAgreement;
+                        if already_typed {
+                            let tail = handle
+                                .inner
+                                .agreement
+                                .lock()
+                                .ok()
+                                .and_then(|mut ag| ag.flush_remaining(Some(&current_hypothesis)));
+                            if let Some(t) = tail {
+                                handle.emit_live_typing(&t).await;
+                            }
+                            handle.record_cleaned_clause(&current_hypothesis);
+                        } else {
+                            handle.commit_clause(&current_hypothesis).await;
+                        }
+                        if let Ok(mut ag) = handle.inner.agreement.lock() {
+                            ag.mark_external_commit();
+                        }
+                        if let Ok(mut st) = handle.inner.state.lock() {
+                            st.clause_start_sample = scanned;
+                        }
+                        handle.reset_online_stream(&mut stream);
+                        prosody_tracker.reset();
+                        current_hypothesis.clear();
+                        last_partial.clear();
                     }
                 }
             }
 
             prosody_tracker.reset();
-            if let Ok(mut ibus) = handle.inner.ibus_engine.lock() {
-                ibus.hide_preedit();
+            if !handle.inner.processing.load(Ordering::SeqCst) {
+                handle.emit_live_preedit("").await;
             }
         });
+    }
+
+    async fn emit_streaming_partial_update(
+        &self,
+        partial: &str,
+        fallback_strategy: FallbackTypingStrategy,
+    ) {
+        if self.live_preedit_supported() {
+            let display = if self.session_rewrites_full_utterance() {
+                let held = self.clausal_commits();
+                if held.is_empty() {
+                    partial.to_string()
+                } else {
+                    format!("{} {}", held.join(" "), partial)
+                }
+            } else {
+                partial.to_string()
+            };
+            self.emit_live_preedit(&display).await;
+            return;
+        }
+
+        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+            ibus.update_preedit(partial, partial.len() as u32, true);
+        }
+
+        if fallback_strategy == FallbackTypingStrategy::LocalAgreement {
+            let delta = self
+                .inner
+                .agreement
+                .lock()
+                .ok()
+                .map(|mut ag| ag.push(partial));
+            if let Some(d) = delta {
+                if !d.confirmed_append.is_empty() {
+                    self.emit_live_typing(&d.confirmed_append).await;
+                }
+            }
+        }
     }
 
     async fn cancel_listen(&self) {
@@ -1875,9 +2304,14 @@ impl PipelineHandle {
             st.capture.take()
         };
         drop(capture);
-        if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-            ibus.hide_preedit();
+        if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+            ledger.reset();
         }
+        if let Ok(mut ag) = self.inner.agreement.lock() {
+            ag.reset_session();
+        }
+        self.emit_live_preedit("").await;
+        self.finish_typing_session().await;
         self.inner.processing.store(false, Ordering::SeqCst);
         self.set_state(SessionState::CANCELLED).await;
         info!("cancelled");
@@ -1894,6 +2328,9 @@ impl PipelineHandle {
             return Ok(());
         }
 
+        let batch_on_stop =
+            self.inner.config.audio.delivery_mode == DictationDeliveryMode::BatchOnStop;
+        let fallback_strategy = self.inner.config.audio.fallback_typing_strategy;
         let use_tier2_stop = self.has_tier2_path();
         let active_id_snapshot = self.active_engine().unwrap_or_default();
         let has_capture = self
@@ -1902,28 +2339,51 @@ impl PipelineHandle {
             .lock()
             .map(|st| st.capture.is_some())
             .unwrap_or(false);
-        let prefer_offline_active = !use_tier2_stop
-            && has_capture
-            && !active_id_snapshot.contains("streaming")
-            && (self.inner.asr.lock().map(|g| g.is_some()).unwrap_or(false)
-                || crate::asr::resolve_model_dir(&active_id_snapshot).is_ok());
-        // Without Tier-2 (and when streaming is the active engine), finalize trailing Tier-1 pre-edit.
-        // With an offline active_model or Tier-2, decode PCM with that engine instead.
-        if self.is_listening() && !use_tier2_stop && !prefer_offline_active {
-            let trailing_preedit = self
+        let prefer_offline_active = batch_on_stop
+            || (!use_tier2_stop
+                && has_capture
+                && !asr::is_streaming_model_id(&active_id_snapshot)
+                && (self.inner.asr.lock().map(|g| g.is_some()).unwrap_or(false)
+                    || crate::asr::resolve_model_dir(&active_id_snapshot).is_ok()));
+
+        let trailing_preedit = self
+            .inner
+            .ibus_engine
+            .lock()
+            .ok()
+            .and_then(|ibus| {
+                if ibus.is_preedit_active() {
+                    Some(ibus.preedit_text.clone())
+                } else {
+                    None
+                }
+            });
+        let la_emitted_tail = !batch_on_stop
+            && !self.live_preedit_supported()
+            && fallback_strategy == FallbackTypingStrategy::LocalAgreement
+            && self
                 .inner
-                .ibus_engine
+                .agreement
                 .lock()
-                .ok()
-                .and_then(|ibus| {
-                    if ibus.is_preedit_active() {
-                        Some(ibus.preedit_text.clone())
-                    } else {
-                        None
-                    }
-                });
-            if let Some(trailing) = trailing_preedit {
-                self.commit_clause(&trailing).await;
+                .map(|g| g.has_clause_emits())
+                .unwrap_or(false);
+
+        if self.is_listening() && !batch_on_stop && !use_tier2_stop && !prefer_offline_active {
+            if la_emitted_tail {
+                let tail = self
+                    .inner
+                    .agreement
+                    .lock()
+                    .ok()
+                    .and_then(|mut ag| ag.flush_remaining(trailing_preedit.as_deref()));
+                if let Some(t) = tail {
+                    self.emit_live_typing(&t).await;
+                }
+                if let Some(ref pre) = trailing_preedit {
+                    self.record_cleaned_clause(pre);
+                }
+            } else if let Some(ref trailing) = trailing_preedit {
+                self.commit_clause(trailing).await;
             }
         } else if self.is_listening() && prefer_offline_active {
             if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
@@ -1969,6 +2429,7 @@ impl PipelineHandle {
             Some(c) => c.stop().map_err(|e| e.to_string())?,
             None => {
                 if !had_prior_clauses && !use_tier2_stop {
+                    self.finish_typing_session().await;
                     self.inner.processing.store(false, Ordering::SeqCst);
                     self.set_state(SessionState::IDLE).await;
                     return Ok(());
@@ -1978,6 +2439,7 @@ impl PipelineHandle {
         };
 
         if cancel_flag.load(Ordering::SeqCst) {
+            self.finish_typing_session().await;
             self.inner.processing.store(false, Ordering::SeqCst);
             self.set_state(SessionState::CANCELLED).await;
             self.schedule_idle_after(Duration::from_millis(1200));
@@ -2001,16 +2463,28 @@ impl PipelineHandle {
             .then(|| samples_16k.clone());
 
         if use_tier2_stop {
+            if la_emitted_tail {
+                let tail_text = self
+                    .inner
+                    .agreement
+                    .lock()
+                    .ok()
+                    .and_then(|mut ag| ag.flush_remaining(trailing_preedit.as_deref()));
+                if let Some(t) = tail_text {
+                    self.emit_live_typing(&t).await;
+                }
+            }
             // Re-read after capture stop: an in-flight pump commit may have advanced the cursor.
             let clause_start = self.clause_start_sample();
             let tail = select_stop_tail_samples(&samples_16k, clause_start);
+            let mut tier2_ok = false;
             if !tail.is_empty() {
                 let next = samples_16k.len();
-                if self
-                    .commit_clause_audio_gated(tail, next, false)
+                tier2_ok = self
+                    .commit_clause_audio_gated(tail, next, false, !la_emitted_tail)
                     .await
-                    .is_none()
-                {
+                    .is_some();
+                if !tier2_ok {
                     warn!(
                         clause_start,
                         tail_n = tail.len(),
@@ -2018,8 +2492,13 @@ impl PipelineHandle {
                     );
                 }
             }
-            if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-                ibus.hide_preedit();
+            if !tier2_ok && la_emitted_tail {
+                if let Some(ref pre) = trailing_preedit {
+                    self.record_cleaned_clause(pre);
+                }
+            }
+            if !self.session_rewrites_full_utterance() {
+                self.emit_live_preedit("").await;
             }
         }
 
@@ -2033,23 +2512,86 @@ impl PipelineHandle {
         };
 
         if !clausal_commits.is_empty() {
-            if !use_tier2_stop {
-                if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
-                    ibus.hide_preedit();
+            let terminal = self.focused_is_terminal();
+            let focused_app_now = self
+                .inner
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.focused_app.clone());
+            let surrounding_now = self
+                .inner
+                .ibus_engine
+                .lock()
+                .ok()
+                .and_then(|e| e.has_surrounding_context.then(|| e.surrounding_text.clone()));
+            let raw_joined = clausal_commits.join(" ");
+            let ext_ctx = ExtensionContext {
+                raw_text: raw_joined.clone(),
+                clauses: clausal_commits,
+                utterance_mode: mode.clone(),
+                extension_id: self.active_extension(),
+                focused_app: focused_app_now,
+                surrounding_text: surrounding_now,
+            };
+            let ext_res = self
+                .inner
+                .extensions
+                .run_with_fallback(&ext_ctx, DEFAULT_EXTENSION_TIMEOUT)
+                .await;
+
+            let (ibus_held, replaceable_chars) = self
+                .inner
+                .commit_ledger
+                .lock()
+                .map(|l| (l.ibus_preedit_held(), l.replaceable_char_count()))
+                .unwrap_or((false, None));
+
+            if ext_res.replaced {
+                if self.live_preedit_supported() && ibus_held {
+                    let _ = self.inner.ibus_bridge.emit_commit(&ext_res.final_text).await;
+                } else if let Some(chars) = replaceable_chars {
+                    let outcome = {
+                        let mut guard = self.inner.typing_session.lock().await;
+                        let sess = guard.get_or_insert_with(StreamingTypingSession::new);
+                        sess.replace_span(chars, &ext_res.final_text, terminal).await
+                    };
+                    if matches!(outcome, InsertOutcome::Copied) {
+                        self.set_outcome_detail(insert::paste_hint(terminal));
+                    }
+                } else {
+                    let _ = insert::insert_text(&ext_res.final_text, terminal).await;
                 }
+            } else if self.live_preedit_supported() && ibus_held {
+                let _ = self.inner.ibus_bridge.emit_commit(&ext_res.final_text).await;
+            } else if !use_tier2_stop {
+                self.emit_live_preedit("").await;
             }
-            let aggregated_text = clausal_commits.join(" ");
+
+            if ext_res.error.is_some() {
+                self.set_outcome_detail("Extension failed; kept raw speech");
+            }
+
+            self.finish_typing_session().await;
+
             let kind = if selection_context.is_some() {
                 "selection_command"
             } else {
                 "dictation"
             };
-            let online_model_id = self
+            let effective_model_id = self
                 .inner
                 .two_tier
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|e| e.tier1.model_id.clone()))
+                .and_then(|g| g.as_ref().map(|e| e.tier2.model_id.clone()))
+                .or_else(|| {
+                    self.inner
+                        .asr
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                })
                 .or_else(|| {
                     self.inner
                         .online_asr
@@ -2057,14 +2599,14 @@ impl PipelineHandle {
                         .ok()
                         .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
                 })
-                .unwrap_or_else(|| crate::asr::DEFAULT_ONLINE_ASR_ID.to_string());
+                .unwrap_or(active_id_snapshot);
             let history_id = self.record_entry(
                 kind,
                 duration_ms,
                 mode.clone(),
-                online_model_id,
-                aggregated_text.clone(),
-                aggregated_text.clone(),
+                effective_model_id,
+                ext_res.raw_text,
+                ext_res.final_text,
                 false,
                 InsertOutcome::Inserted,
                 retained_samples.as_deref().unwrap_or(&[]),
@@ -2081,6 +2623,7 @@ impl PipelineHandle {
         // Tier-2 stop path already considered the clause tail — never fall back to
         // full-buffer monolithic offline decode (would re-decode committed audio).
         if use_tier2_stop {
+            self.finish_typing_session().await;
             info!("tier2 stop produced no text; returning to idle");
             self.inner.processing.store(false, Ordering::SeqCst);
             self.set_state(SessionState::IDLE).await;
@@ -2125,7 +2668,7 @@ impl PipelineHandle {
                     match AsrEngine::load(&target_model_id) {
                         Ok(engine) => {
                             info!(model_id = %target_model_id, "dynamically loaded configured ASR model");
-                            *asr_guard = Some(engine);
+                            *asr_guard = Some(Arc::new(engine));
                         }
                         Err(e) => {
                             warn!(error = %e, model_id = %target_model_id, "failed to load configured ASR model; clearing resident model");
@@ -5392,5 +5935,183 @@ mod tests {
         })
         .await;
     }
+
+    #[test]
+    fn delivery_mode_controls_tier2_path_and_focus_change_resets_commit_ledger() {
+        let mut batch_cfg = NaradConfig::default();
+        assert_eq!(
+            batch_cfg.audio.delivery_mode,
+            DictationDeliveryMode::StreamingLive
+        );
+        batch_cfg.audio.delivery_mode = DictationDeliveryMode::BatchOnStop;
+        let (_dir, pipe) = test_pipe_with_config(batch_cfg);
+        assert!(
+            !pipe.has_tier2_path(),
+            "BatchOnStop must disable live Tier-2 streaming path unless explicitly overridden"
+        );
+
+        {
+            let mut st = pipe.inner.state.lock().expect("state");
+            st.dbus_state = SessionState::LISTENING.to_string();
+            st.focused_app = Some("com.example.Editor".to_string());
+        }
+        {
+            let mut ledger = pipe.inner.commit_ledger.lock().expect("ledger");
+            ledger.record_clause("hello");
+            ledger.record_live_emit("hello", crate::extensions::LiveChannel::LibeiDirect);
+            assert_eq!(ledger.replaceable_char_count(), Some(5));
+        }
+
+        pipe.report_focus("org.gnome.Terminal")
+            .expect("report_focus");
+
+        let ledger = pipe.inner.commit_ledger.lock().expect("ledger");
+        assert_eq!(
+            ledger.replaceable_char_count(),
+            None,
+            "focus change must clear cursor span so Stop never backspaces into new window"
+        );
+        assert_eq!(ledger.raw_clauses(), &["hello".to_string()]);
+    }
+
+    struct ReplaceExt;
+    impl crate::extensions::TranscriptExtension for ReplaceExt {
+        fn id(&self) -> &str {
+            "domain-rewrite"
+        }
+
+        fn name(&self) -> &str {
+            "Domain Rewrite"
+        }
+
+        fn transform<'a>(
+            &'a self,
+            _ctx: &'a crate::extensions::ExtensionContext,
+        ) -> crate::extensions::ExtensionFuture<'a> {
+            Box::pin(async {
+                Ok(crate::extensions::ExtensionOutcome::ReplaceText(
+                    "DEPLOY COMPLETE.".to_string(),
+                ))
+            })
+        }
+    }
+
+    struct FailingExt;
+    impl crate::extensions::TranscriptExtension for FailingExt {
+        fn id(&self) -> &str {
+            "broken-ext"
+        }
+
+        fn name(&self) -> &str {
+            "Broken Ext"
+        }
+
+        fn transform<'a>(
+            &'a self,
+            _ctx: &'a crate::extensions::ExtensionContext,
+        ) -> crate::extensions::ExtensionFuture<'a> {
+            Box::pin(async { Err(anyhow::anyhow!("boom")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_replaces_streamed_span_and_preserves_raw_text_in_history() {
+        let (_dir, pipe) = test_pipe();
+        pipe.register_extension(Arc::new(ReplaceExt));
+        pipe.set_active_extension(Some("domain-rewrite".into()));
+        pipe.set_tier2_override(Arc::new(|_samples: &[f32]| Ok(String::new())));
+
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            let pcm = vec![0.1f32; 16_000];
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.listen_started = Some(Instant::now());
+                st.clausal_commits.push("hello world".into());
+                st.clause_start_sample = 16_000;
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm));
+            }
+            {
+                let mut ledger = pipe.inner.commit_ledger.lock().expect("ledger");
+                ledger.record_clause("hello world");
+                ledger.record_live_emit(
+                    "hello world",
+                    crate::extensions::LiveChannel::LibeiDirect,
+                );
+            }
+
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(pipe.snapshot_props().expect("props").0, SessionState::INSERTED);
+
+            let log = pasted.lock().expect("pasted").clone();
+            assert_eq!(
+                log,
+                vec!["<<BS:11>>".to_string(), "DEPLOY COMPLETE.".to_string()],
+                "Stop must erase 11 live-typed chars and insert transformed extension text"
+            );
+
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert_eq!(entry.raw_text, "hello world");
+            assert_eq!(entry.final_text, "DEPLOY COMPLETE.");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failing_extension_keeps_raw_speech_in_history_and_sets_notice() {
+        let (_dir, pipe) = test_pipe();
+        pipe.register_extension(Arc::new(FailingExt));
+        pipe.set_active_extension(Some("broken-ext".into()));
+        pipe.set_tier2_override(Arc::new(|_samples: &[f32]| Ok(String::new())));
+
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            let pcm = vec![0.1f32; 16_000];
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.listen_started = Some(Instant::now());
+                st.clausal_commits.push("raw spoken words".into());
+                st.clause_start_sample = 16_000;
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm));
+            }
+            {
+                let mut ledger = pipe.inner.commit_ledger.lock().expect("ledger");
+                ledger.record_clause("raw spoken words");
+                ledger.record_live_emit(
+                    "raw spoken words",
+                    crate::extensions::LiveChannel::LibeiDirect,
+                );
+            }
+
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(pipe.snapshot_props().expect("props").0, SessionState::INSERTED);
+
+            let log = pasted.lock().expect("pasted").clone();
+            assert!(
+                log.is_empty(),
+                "failing extension must not overwrite live-typed raw text: {log:?}"
+            );
+            assert_eq!(
+                pipe.outcome_detail().expect("detail"),
+                "Extension failed; kept raw speech"
+            );
+
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert_eq!(entry.raw_text, "raw spoken words");
+            assert_eq!(entry.final_text, "raw spoken words");
+        })
+        .await;
+    }
 }
+
 

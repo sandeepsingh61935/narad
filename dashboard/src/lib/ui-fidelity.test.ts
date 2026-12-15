@@ -20,10 +20,10 @@ test("Seam 1: app.html must be 100% offline with zero external Google Fonts link
   );
 });
 
-test("Seam 2: +layout.svelte wraps app in stage canvas with dynamic sidebar footer and statusbar", () => {
+test("Seam 2: +layout.svelte wraps app in stage canvas with dynamic sidebar footer and no bottom statusbar", () => {
   const layout = readFileSync(join(here, "../routes/+layout.svelte"), "utf8");
   assert.ok(layout.includes('class="stage') || layout.includes("stage"), "+layout.svelte should contain a .stage wrapper");
-  assert.ok(layout.includes('class="statusbar"'), "+layout.svelte should render a .statusbar");
+  assert.equal(layout.includes('class="statusbar"'), false, "+layout.svelte should not render a bottom .statusbar");
   assert.ok(
     layout.includes("getSidebarFooter"),
     "+layout.svelte should have dynamic sidebar footer per route",

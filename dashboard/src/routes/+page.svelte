@@ -738,14 +738,22 @@
         if (!metaLoaded || refreshMeta) {
           metaLoaded = true;
           try {
-            const config = await invoke<DashboardConfig>("load_config");
+            const [config, status, modelStatus] = await Promise.all([
+              invoke<DashboardConfig>("load_config").catch(() => null),
+              invoke<SessionStatus>("session_status").catch(() => null),
+              invoke<{ activeModelId?: string }>("get_daemon_model_status").catch(() => null),
+            ]);
             if (config) {
               modelId = config.models.asr_english;
               mode = config.general.active_mode;
             }
-            const status = await invoke<SessionStatus>("session_status");
-            paused = status.paused;
-            mode = status.mode;
+            if (modelStatus?.activeModelId) {
+              modelId = modelStatus.activeModelId;
+            }
+            if (status) {
+              paused = status.paused;
+              mode = status.mode;
+            }
           } catch {
             // ignore
           }
@@ -1010,9 +1018,6 @@
     } else if (e.key === "k" || e.key === "K" || e.key === "ArrowUp") {
       e.preventDefault();
       moveSelection(-1);
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      void insertAtCursor();
     } else if (e.key === "c" || e.key === "C") {
       e.preventDefault();
       void copyTranscript();
@@ -1024,8 +1029,14 @@
 
   onMount(() => {
     void loadHistory(true);
+    function onActiveModelChanged(e: Event) {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) modelId = detail;
+    }
+    window.addEventListener("narad-active-model-changed", onActiveModelChanged);
     document.addEventListener("selectionchange", syncTranscriptSelection);
     return () => {
+      window.removeEventListener("narad-active-model-changed", onActiveModelChanged);
       document.removeEventListener("selectionchange", syncTranscriptSelection);
       if (searchDebounce) {
         clearTimeout(searchDebounce);
@@ -1114,15 +1125,6 @@
             </p>
           </div>
           <div class="detail-actions">
-            <button
-              type="button"
-              class="btn btn-primary"
-              id="insert"
-              data-od-id="insert-at-cursor"
-              onclick={() => void insertAtCursor()}
-            >
-              Insert at cursor <span class="kbd">Enter</span>
-            </button>
             <button
               type="button"
               class="btn"
@@ -1248,31 +1250,7 @@
               AI cleaned
             </button>
           </div>
-          <div class="version-actions">
-            <button
-              type="button"
-              class="btn btn-quiet"
-              id="add-dict"
-              onmousedown={captureDictSelection}
-              onclick={() => openDictDialog()}
-            >
-              {selectedTranscriptText
-                ? `Add "${selectedTranscriptText.length > 18 ? selectedTranscriptText.slice(0, 18) + "…" : selectedTranscriptText}" to dictionary`
-                : "Add to dictionary"}
-            </button>
-            <button
-              type="button"
-              class="btn btn-quiet"
-              id="keep"
-              data-od-id="keep-clip"
-              onclick={() => {
-                selectedEntry.audio_path = selectedEntry.audio_path ? null : "/var/tmp/narad/audio.wav";
-                toast(selectedEntry.audio_path ? "Clip retained" : "Clip discarded");
-              }}
-            >
-              {selectedEntry.audio_path ? "Discard clip" : "Keep clip"}
-            </button>
-          </div>
+          <span class="small muted">Select text below to add to dictionary</span>
         </div>
 
         <div class="transcript-wrap" bind:this={transcriptWrapEl}>
@@ -1305,12 +1283,10 @@
           </p>
         </div>
 
-
-
-        <!-- Provenance Footer -->
+        <!-- Recording Metadata Bar -->
         <div class="mt-auto px-[18px] py-3 border-t border-border flex items-center justify-between text-xs muted mono">
           <div class="flex items-center gap-3">
-            <span>Model: <b class="text-fg font-medium">{selectedEntry.asr_model || modelId}</b></span>
+            <span>Model: <b class="text-fg font-medium">{modelId}</b></span>
             <span>·</span>
             <span>Duration: <b class="text-fg font-medium">{formatDuration(selectedEntry.duration_ms)}</b></span>
           </div>

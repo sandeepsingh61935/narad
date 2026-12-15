@@ -18,7 +18,9 @@ test("history page has master-detail split layout and required controls", () => 
   assert.ok(historyPage.includes('id="pause-banner"'));
   assert.ok(historyPage.includes('id="count"'));
   assert.ok(historyPage.includes('id="q"'));
-  assert.ok(historyPage.includes('id="insert"'));
+  assert.equal(historyPage.includes('id="insert"'), false);
+  assert.equal(historyPage.includes('id="add-dict"'), false);
+  assert.equal(historyPage.includes('id="keep"'), false);
   assert.ok(historyPage.includes('id="copy"'));
   assert.ok(historyPage.includes('id="delete"'));
   assert.ok(historyPage.includes('id="play"'));
@@ -28,7 +30,7 @@ test("history page has master-detail split layout and required controls", () => 
   assert.ok(historyPage.includes('id="show-raw"'));
   assert.ok(historyPage.includes('id="show-clean"'));
   assert.ok(historyPage.includes('id="body"'));
-  assert.ok(historyPage.includes("Add to dictionary"));
+  assert.ok(historyPage.includes("to dictionary"));
   assert.ok(historyPage.includes("data-od-id=\"history-list\""));
   assert.ok(historyPage.includes("data-od-id=\"transcript-detail\""));
 });

@@ -151,7 +151,6 @@
       shortcuts: [
         { kbd: "J", label: "" },
         { kbd: "K", label: "move" },
-        { kbd: "Enter", label: "insert" },
         { kbd: "C", label: "copy" },
         { kbd: "Del", label: "delete" },
         { kbd: "/", label: "search" },
@@ -310,14 +309,6 @@
           {@render children()}
         </main>
       </div>
-      <footer class="statusbar" data-od-id="statusbar">
-        {#each getStatusShortcuts(page.url.pathname) as item}
-          <span><span class="kbd">{item.kbd}</span> {item.label}</span>
-        {/each}
-        <span class="spacer mono">
-          {getStatusSpacer(page.url.pathname)}
-        </span>
-      </footer>
       <ToastHost />
       <SetupModal bind:open={showSetupModal} />
     </div>

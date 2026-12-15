@@ -216,14 +216,17 @@ async fn crawl_ax_names(root: &AccessibleProxy<'_>) -> Vec<String> {
 }
 
 async fn collect_node_strings(node: &AccessibleProxy<'_>, out: &mut Vec<String>) {
-    if let Ok(role) = node.get_role().await {
+    let role = node.get_role().await.ok();
+    if let Some(r) = role {
         let states = node.get_state().await.unwrap_or_else(|_| StateSet::empty());
-        if should_skip_ax_node(role, states) {
+        if should_skip_ax_node(r, states) {
             return;
         }
     }
-    if let Ok(name) = node.name().await {
-        out.extend(extract_identifiers(&name));
+    if !role.is_some_and(is_chrome_label_role) {
+        if let Ok(name) = node.name().await {
+            out.extend(extract_identifiers(&name));
+        }
     }
     if let Ok(proxies) = node.proxies().await {
         if let Ok(text) = proxies.text().await {
@@ -237,6 +240,35 @@ async fn collect_node_strings(node: &AccessibleProxy<'_>, out: &mut Vec<String>)
             }
         }
     }
+}
+
+/// AT-SPI widget/chrome roles whose own label is UI chrome (`"Editor"`, `"Save"`, `"Open"`),
+/// not user domain content.
+pub fn is_chrome_label_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::ToggleButton
+            | Role::PushButtonMenu
+            | Role::MenuItem
+            | Role::CheckMenuItem
+            | Role::RadioMenuItem
+            | Role::TearoffMenuItem
+            | Role::Menu
+            | Role::MenuBar
+            | Role::ToolBar
+            | Role::Header
+            | Role::StatusBar
+            | Role::ScrollBar
+            | Role::ToolTip
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::ComboBox
+            | Role::PageTab
+            | Role::Separator
+            | Role::Frame
+            | Role::Window
+    )
 }
 
 /// Whether an AT-SPI node must be excluded from harvest text collection.
@@ -283,6 +315,9 @@ pub const COMMON_UI_LABELS: &[&str] = &[
     "profile", "login", "logout", "password", "email", "status", "loading",
     "visual", "studio", "code", "chrome", "firefox", "terminal", "documents",
     "downloads", "desktop", "bookmarks", "history", "favorites",
+    "editor", "text", "untitled", "document", "unsaved", "markdown", "plain",
+    "workspace", "explorer", "outline", "breadcrumbs", "headerbar", "gnome",
+    "gtk", "adwaita", "buffer", "insert", "normal",
     // Narad HUD / shell chrome — short unigrams loop the beam when used as hotwords
     // (see spikes/asr-bench/RESULTS-two-tier.md score-2.0 loop; Cases HUD/mic/Desk).
     "hud", "mic", "microphone", "micro", "desk", "browser", "privacy", "narad",
@@ -575,6 +610,31 @@ mod tests {
         assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Code"))); // in dict or UI baseline
         assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Visual")));
         assert!(!out.iter().any(|t| t.eq_ignore_ascii_case("Studio")));
+    }
+
+    #[test]
+    fn filter_drops_editor_text_and_gnome_chrome() {
+        let dict = HashSet::new();
+        let title_out = tokens_from_window_title("Untitled Document — Text Editor", &dict);
+        assert!(title_out.is_empty(), "expected chrome-only title filtered, got {title_out:?}");
+        let screen_out = filter_harvest_tokens(
+            [
+                "Editor".into(),
+                "Text".into(),
+                "Document".into(),
+                "HeaderBar".into(),
+                "SessionCommitLedger".into(),
+                "parakeet_tdt".into(),
+            ],
+            &dict,
+        );
+        assert_eq!(
+            screen_out,
+            vec!["SessionCommitLedger".to_string(), "parakeet_tdt".to_string()]
+        );
+        assert!(is_chrome_label_role(Role::Button));
+        assert!(is_chrome_label_role(Role::MenuItem));
+        assert!(!is_chrome_label_role(Role::DocumentFrame));
     }
 
     #[test]

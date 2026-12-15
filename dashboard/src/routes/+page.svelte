@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
-  import { ACTIVE_MODES, type DashboardConfig } from "$lib/config";
+  import { ACTIVE_MODES, defaultConfig, type DashboardConfig } from "$lib/config";
+  import { cleanDictionaryPairs, validateDictionaryPair } from "$lib/dictionary";
   import {
     displayText,
     formatDuration,
@@ -184,6 +185,15 @@
   let textView = $state<TextView>("final");
   let actionBusy = $state(false);
 
+  // Add-to-dictionary (Custom words) dialog state
+  let dictOpen = $state(false);
+  let dictWord = $state("");
+  let dictSpoken = $state("");
+  let dictError = $state("");
+  let dictSaving = $state(false);
+  let dictWordEl: HTMLInputElement | null = $state(null);
+  let pendingDictSelection = "";
+
   // Audio player state
   type DecodedClip = { buffer: AudioBuffer; peaks: number[]; gain: number };
   const CLIP_CACHE_MAX = 6;
@@ -252,19 +262,56 @@
     return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
   }
 
+  const APP_NAME_MAP: Record<string, string> = {
+    antigravity: "Antigravity",
+    "google-chrome": "Google Chrome",
+    chromium: "Chromium",
+    firefox: "Firefox",
+    "org.mozilla.firefox": "Firefox",
+    "org.gnome.texteditor": "Text Editor",
+    "org.gnome.builder": "Builder",
+    "org.gnome.terminal": "Terminal",
+    "org.gnome.ptyxis": "Ptyxis",
+    "org.gnome.notes": "Notes",
+    "com.visualstudio.code": "VS Code",
+    code: "VS Code",
+    cursor: "Cursor",
+    obsidian: "Obsidian",
+    slack: "Slack",
+    zed: "Zed",
+  };
+
   function appDisplayName(appId: string | null | undefined): string {
-    if (!appId || appId.trim() === "") return "Text Editor";
-    if (appId.includes("TextEditor")) return "Text Editor";
-    if (appId.includes("Builder")) return "Builder";
-    if (appId.includes("Terminal")) return "Terminal";
-    if (appId.includes("Notes")) return "Notes";
-    return appId.split(".").pop() || appId;
+    const raw = appId?.trim() ?? "";
+    if (!raw) return "";
+    const lower = raw.toLowerCase();
+    if (APP_NAME_MAP[lower]) return APP_NAME_MAP[lower];
+    for (const [key, label] of Object.entries(APP_NAME_MAP)) {
+      if (lower.endsWith(`.${key}`) || lower.includes(key)) return label;
+    }
+    const tail = raw.split(".").pop() || raw;
+    return tail
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
-  function deliveryLabel(status: string | null | undefined): string {
+  function deliveryLabel(status: string | null | undefined, appName = ""): string {
+    if (appName) {
+      if (status === "skipped") return `Copied to clipboard (in ${appName})`;
+      if (status === "failed") return `Not inserted in ${appName}`;
+      return `Inserted in ${appName}`;
+    }
     if (status === "skipped") return "Copied to clipboard";
     if (status === "failed") return "Not inserted";
     return "Inserted at cursor";
+  }
+
+  function listDestinationLabel(item: HistoryEntry): string {
+    const app = appDisplayName(item.app_id);
+    if (!app) return deliveryLabel(item.insert_status);
+    if (item.insert_status === "skipped") return `${app} · Copied`;
+    if (item.insert_status === "failed") return `${app} · Failed`;
+    return app;
   }
 
   function ensureAudioChain(): {
@@ -812,27 +859,90 @@
     }
   }
 
-  async function addWordToDictionary(word: string) {
-    const term = word.trim();
-    if (!term) return;
+  function captureDictSelection() {
+    if (typeof window === "undefined") return;
+    pendingDictSelection = window.getSelection()?.toString().trim() ?? "";
+  }
+
+  function openDictDialog() {
+    const sel =
+      pendingDictSelection ||
+      (typeof window !== "undefined" ? window.getSelection()?.toString().trim() ?? "" : "");
+    pendingDictSelection = "";
+    dictWord = sel.split(/\r?\n/)[0]?.trim() ?? "";
+    dictSpoken = "";
+    dictError = "";
+    dictOpen = true;
+    setTimeout(() => dictWordEl?.focus(), 0);
+  }
+
+  function closeDictDialog() {
+    dictOpen = false;
+    dictError = "";
+  }
+
+  async function addWordToDictionary(word: string, spokenOverride = ""): Promise<boolean> {
+    const written = word.trim();
+    const spoken = spokenOverride.trim() || written;
+    const validation = validateDictionaryPair({ spoken, written });
+    if (!written) {
+      dictError = "Enter a word or phrase to save.";
+      return false;
+    }
+    if (!validation.valid) {
+      dictError = validation.error || "Invalid phrase.";
+      return false;
+    }
+
+    dictSaving = true;
+    dictError = "";
     try {
       if (isTauri()) {
-        const config = await invoke<DashboardConfig>("load_config");
-        const exists = config.vocabulary.some(
-          (v) => v.written.toLowerCase() === term.toLowerCase(),
+        const cfg = (await invoke<DashboardConfig>("load_config")) ?? defaultConfig();
+        const exists = cfg.vocabulary.some(
+          (v) =>
+            v.written.toLowerCase() === written.toLowerCase() &&
+            v.spoken.toLowerCase() === spoken.toLowerCase(),
         );
         if (!exists) {
-          config.vocabulary.push({ spoken: term, written: term });
-          await saveDashboardConfig(config);
+          cfg.vocabulary = cleanDictionaryPairs([
+            ...cfg.vocabulary,
+            { spoken, written },
+          ]);
+          const res = await saveDashboardConfig(cfg);
+          if (!res.ok) {
+            dictError = res.error || "Failed to save Custom words.";
+            return false;
+          }
         }
       }
-      toast(`Added "${term}" to dictionary`);
-    } catch {
-      toast(`Added "${term}" to dictionary`);
+      toast(`Saved "${written}" to Custom words`);
+      return true;
+    } catch (e) {
+      dictError = e instanceof Error ? e.message : String(e);
+      return false;
+    } finally {
+      dictSaving = false;
+    }
+  }
+
+  async function saveDictDialog() {
+    if (dictSaving) return;
+    const ok = await addWordToDictionary(dictWord, dictSpoken);
+    if (ok) {
+      closeDictDialog();
     }
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (dictOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeDictDialog();
+      }
+      return;
+    }
+
     const target = e.target as HTMLElement | null;
     const isInput = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.tagName === "SELECT";
 
@@ -938,7 +1048,7 @@
               onclick={() => selectEntry(item.id)}
             >
               <span class="hist-time">{formatTime(item.created_at)}</span>
-              <span class="hist-dest">{deliveryLabel(item.insert_status)}</span>
+              <span class="hist-dest">{listDestinationLabel(item)}</span>
               <span class="hist-preview">{item.final_text || item.raw_text}</span>
             </button>
           {/each}
@@ -952,7 +1062,7 @@
           <div>
             <h2 id="d-title">{formatTime(selectedEntry.created_at)}</h2>
             <p class="small muted meta-line" id="d-meta">
-              {appDisplayName(selectedEntry.app_id)} · {deliveryLabel(selectedEntry.insert_status)}
+              {deliveryLabel(selectedEntry.insert_status, appDisplayName(selectedEntry.app_id))}
             </p>
           </div>
           <div class="detail-actions">
@@ -987,7 +1097,8 @@
               type="button"
               class="btn btn-quiet"
               id="add-dict"
-              onclick={() => toast("Add to dictionary")}
+              onmousedown={captureDictSelection}
+              onclick={openDictDialog}
             >
               Add to dictionary
             </button>
@@ -1129,5 +1240,91 @@
         </div>
       {/if}
     </section>
+  </div>
+</div>
+
+<!-- Add to Custom words (Dictionary) Modal Dialog -->
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="dialog-scrim"
+  id="hist-dict-scrim"
+  hidden={!dictOpen}
+  onclick={(e) => {
+    if ((e.target as HTMLElement).id === "hist-dict-scrim") closeDictDialog();
+  }}
+>
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="dialog"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="hist-dict-title"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+  >
+    <h2 id="hist-dict-title">Add to custom words</h2>
+    <p>
+      Narad will prefer this spelling whenever it hears this phrase. Saved entries appear in
+      <a href="/words" onclick={closeDictDialog} style="text-decoration: underline;">Custom words</a>.
+    </p>
+
+    <div class="field">
+      <label class="field-label" for="hist-dict-word">Word or phrase</label>
+      <input
+        class="input"
+        id="hist-dict-word"
+        autocomplete="off"
+        spellcheck="false"
+        bind:this={dictWordEl}
+        bind:value={dictWord}
+        placeholder="e.g. Antigravity or drm_ioctl_kernel"
+        onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void saveDictDialog();
+          }
+        }}
+      />
+    </div>
+
+    <div class="field field-gap">
+      <label class="field-label" for="hist-dict-spoken">
+        Spoken as <span class="muted">optional</span>
+      </label>
+      <input
+        class="input"
+        id="hist-dict-spoken"
+        autocomplete="off"
+        bind:value={dictSpoken}
+        placeholder="e.g. what Narad heard instead"
+        onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void saveDictDialog();
+          }
+        }}
+      />
+    </div>
+
+    {#if dictError}
+      <div class="field-error mt-2" role="alert">
+        {dictError}
+      </div>
+    {/if}
+
+    <div class="dialog-actions">
+      <button type="button" class="btn" onclick={closeDictDialog}>
+        Cancel
+      </button>
+      <button
+        type="button"
+        class="btn btn-primary"
+        disabled={dictSaving}
+        onclick={() => void saveDictDialog()}
+      >
+        {dictSaving ? "Saving…" : "Save word"}
+      </button>
+    </div>
   </div>
 </div>

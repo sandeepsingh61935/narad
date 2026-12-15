@@ -31,8 +31,8 @@ export default defineConfig(() => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 3. tell Vite to ignore watching `src-tauri` and Cargo target caches
+      ignored: ["**/src-tauri/**", "**/target/**"],
     },
   },
 }));

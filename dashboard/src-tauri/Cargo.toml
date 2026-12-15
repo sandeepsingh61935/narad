@@ -11,7 +11,7 @@ license = "MIT"
 
 [lib]
 name = "dashboard_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -27,9 +27,22 @@ zbus = "5"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 sha2 = "0.10"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
+[profile.fast]
+inherits = "release"
+lto = false
+opt-level = 2
+codegen-units = 16
+
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

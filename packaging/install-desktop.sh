@@ -85,8 +85,11 @@ if ! pgrep -x naradd >/dev/null 2>&1; then
   fi
 fi
 
-# Ensure smooth rendering on Linux Wayland (Intel/Nvidia hybrid / Mesa)
-export WEBKIT_DISABLE_DMABUF_RENDERER=1
+# Disable DMA-BUF renderer only on proprietary NVIDIA Wayland setups where explicit sync/GBM can stall;
+# Mesa (Intel i915, AMD amdgpu, nouveau) needs DMA-BUF active for 60+ FPS GPU compositing.
+if [[ -e /proc/driver/nvidia/version && -z "${WEBKIT_DISABLE_DMABUF_RENDERER:-}" ]]; then
+  export WEBKIT_DISABLE_DMABUF_RENDERER=1
+fi
 
 exec "${HOME}/.local/bin/narad-dashboard-bin" "$@"
 EOF

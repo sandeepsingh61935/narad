@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Install Narad dashboard desktop icon, launcher, and application entry.
-# Usage: packaging/install-desktop.sh [--debug]
+# Usage: packaging/install-desktop.sh [--debug|--fast]
 set -euo pipefail
 
-DEBUG=0
+MODE="release"
 for arg in "$@"; do
   case "$arg" in
-    --debug) DEBUG=1 ;;
+    --debug) MODE="debug" ;;
+    --fast) MODE="fast" ;;
     -h|--help)
-      echo "Usage: $0 [--debug]"
+      echo "Usage: $0 [--debug|--fast]"
       echo "  (default) Install release dashboard binary and desktop launcher"
+      echo "  --fast    Install zero-LTO fast-profile binary instead"
       echo "  --debug   Install debug dashboard binary instead"
       exit 0
       ;;
@@ -38,19 +40,29 @@ fi
 cd "$REPO_ROOT"
 
 # 1. Locate or build dashboard binary
-if [[ "$DEBUG" -eq 1 ]]; then
-  BIN_SRC="$REPO_ROOT/dashboard/src-tauri/target/debug/dashboard"
-  if [[ ! -x "$BIN_SRC" ]]; then
-    echo "debug dashboard not found at $BIN_SRC; building..."
-    (cd "$REPO_ROOT/dashboard" && bun run tauri build --debug --no-bundle)
-  fi
-else
-  BIN_SRC="$REPO_ROOT/dashboard/src-tauri/target/release/dashboard"
-  if [[ ! -x "$BIN_SRC" ]]; then
-    echo "building release dashboard..."
-    (cd "$REPO_ROOT/dashboard" && bun run tauri build --no-bundle)
-  fi
-fi
+case "$MODE" in
+  debug)
+    BIN_SRC="$REPO_ROOT/dashboard/src-tauri/target/debug/dashboard"
+    if [[ ! -x "$BIN_SRC" ]]; then
+      echo "debug dashboard not found at $BIN_SRC; building..."
+      (cd "$REPO_ROOT/dashboard" && bun run tauri build --debug --no-bundle)
+    fi
+    ;;
+  fast)
+    BIN_SRC="$REPO_ROOT/dashboard/src-tauri/target/fast/dashboard"
+    if [[ ! -x "$BIN_SRC" ]]; then
+      echo "fast dashboard not found at $BIN_SRC; building..."
+      (cd "$REPO_ROOT/dashboard" && bun run tauri:fast)
+    fi
+    ;;
+  release)
+    BIN_SRC="$REPO_ROOT/dashboard/src-tauri/target/release/dashboard"
+    if [[ ! -x "$BIN_SRC" ]]; then
+      echo "building release dashboard..."
+      (cd "$REPO_ROOT/dashboard" && bun run tauri build --no-bundle)
+    fi
+    ;;
+esac
 
 if [[ ! -x "$BIN_SRC" ]]; then
   echo "binary not executable: $BIN_SRC" >&2

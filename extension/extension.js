@@ -758,6 +758,9 @@ export default class NaradExtension extends Extension {
         if (this._originalInputSource !== null)
             return;
 
+        this._activatedViaIbusFallback = false;
+        this._previousIbusEngineName = null;
+
         try {
             const isManager = Keyboard.getInputSourceManager?.();
             if (isManager) {
@@ -777,12 +780,20 @@ export default class NaradExtension extends Extension {
 
         try {
             const ibusManager = IBusManager.getIBusManager?.();
-            if (ibusManager) {
-                if (!this._originalInputSource) {
-                    const isManager = Keyboard.getInputSourceManager?.();
-                    this._originalInputSource = isManager?.currentSource || 'default';
+            if (ibusManager && typeof ibusManager.setEngine === 'function') {
+                const isManager = Keyboard.getInputSourceManager?.();
+                const current = isManager?.currentSource || null;
+                if (!this._originalInputSource)
+                    this._originalInputSource = current || 'default';
+                if (typeof ibusManager._currentEngineName === 'string' && ibusManager._currentEngineName) {
+                    this._previousIbusEngineName = ibusManager._currentEngineName;
+                } else if (current?.type === 'xkb' && typeof current.id === 'string' && current.id) {
+                    this._previousIbusEngineName = `xkb:${current.id.split('+')[0]}::eng`;
+                } else if (current?.type === 'ibus' && typeof current.id === 'string' && current.id) {
+                    this._previousIbusEngineName = current.id;
                 }
-                ibusManager.setEngine('narad');
+                this._activatedViaIbusFallback = true;
+                ibusManager.setEngine('narad', () => {});
                 return;
             }
         } catch (e) {
@@ -802,13 +813,24 @@ export default class NaradExtension extends Extension {
     }
 
     _restoreOriginalInputSource() {
-        if (!this._originalInputSource)
+        if (!this._originalInputSource && !this._activatedViaIbusFallback)
             return;
 
         const original = this._originalInputSource;
+        const viaFallback = Boolean(this._activatedViaIbusFallback);
+        const prevEngine = this._previousIbusEngineName;
         this._originalInputSource = null;
+        this._activatedViaIbusFallback = false;
+        this._previousIbusEngineName = null;
 
         try {
+            if (viaFallback) {
+                const ibusManager = IBusManager.getIBusManager?.();
+                if (ibusManager && typeof ibusManager.setEngine === 'function' && prevEngine && prevEngine !== 'narad') {
+                    ibusManager.setEngine(prevEngine, () => {});
+                }
+            }
+
             if (typeof original === 'object' && original !== null) {
                 if (typeof original.activate === 'function') {
                     original.activate(true);
@@ -822,8 +844,8 @@ export default class NaradExtension extends Extension {
 
             if (typeof original === 'string' && original !== 'default') {
                 const ibusManager = IBusManager.getIBusManager?.();
-                if (ibusManager) {
-                    ibusManager.setEngine(original);
+                if (ibusManager && typeof ibusManager.setEngine === 'function') {
+                    ibusManager.setEngine(original, () => {});
                     return;
                 }
             }

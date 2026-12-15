@@ -1188,16 +1188,14 @@ pub async fn download_model_resumable(
         }
     }
 
+    // Remove partial state marker now that all files are promoted before validating layout
+    let _ = std::fs::remove_file(&state_path);
+
     if !dir_has_valid_weights(&pack_dir) {
-        // Remove state file only if directory itself is clean; wait if missing weights return err
-        let _ = std::fs::remove_file(&state_path);
         return Err(format!(
             "Downloaded repository {full_repo} did not contain complete ASR weights + tokens.txt"
         ));
     }
-
-    // Remove partial state marker now that pack is complete
-    let _ = std::fs::remove_file(&state_path);
 
     let final_total = total_bytes.max(completed_files_bytes);
     on_progress(DownloadProgress {
@@ -1449,6 +1447,24 @@ mod tests {
 
         discard_partial_download(&tmp, "whisper-tiny").unwrap();
         assert!(get_partial_downloads(&tmp).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn completed_pack_validates_after_state_file_removal() {
+        let tmp = std::env::temp_dir().join(format!("narad-hf-complete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(tmp.join("turbo-encoder.int8.onnx"), vec![0u8; 8192]).unwrap();
+        std::fs::write(tmp.join("tokens.txt"), b"<|endoftext|> 0\n").unwrap();
+        let state_path = tmp.join(STATE_FILENAME);
+        std::fs::write(&state_path, "{}").unwrap();
+
+        assert!(!dir_has_valid_weights(&tmp));
+        std::fs::remove_file(&state_path).unwrap();
+        assert!(dir_has_valid_weights(&tmp));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

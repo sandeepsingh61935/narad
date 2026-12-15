@@ -20,14 +20,13 @@ test("Seam 1: app.html must be 100% offline with zero external Google Fonts link
   );
 });
 
-test("Seam 2: +layout.svelte wraps app in stage canvas with dynamic sidebar footer and no bottom statusbar", () => {
+test("Seam 2: +layout.svelte wraps app in stage canvas with clean header and no footer/model stamps", () => {
   const layout = readFileSync(join(here, "../routes/+layout.svelte"), "utf8");
   assert.ok(layout.includes('class="stage') || layout.includes("stage"), "+layout.svelte should contain a .stage wrapper");
   assert.equal(layout.includes('class="statusbar"'), false, "+layout.svelte should not render a bottom .statusbar");
-  assert.ok(
-    layout.includes("getSidebarFooter"),
-    "+layout.svelte should have dynamic sidebar footer per route",
-  );
+  assert.equal(layout.includes('class="sidebar-foot"'), false, "+layout.svelte should not render a .sidebar-foot");
+  assert.equal(layout.includes('class="header-view"'), false, "+layout.svelte header should not show route title");
+  assert.equal(layout.includes("Ready · local"), false, "+layout.svelte header should not show Ready · local");
 });
 
 test("Seam 3: Settings must NOT have rogue secondary sidebar +layout.svelte or stitch.css", () => {

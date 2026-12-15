@@ -1286,7 +1286,7 @@
         <!-- Recording Metadata Bar -->
         <div class="mt-auto px-[18px] py-3 border-t border-border flex items-center justify-between text-xs muted mono">
           <div class="flex items-center gap-3">
-            <span>Model: <b class="text-fg font-medium">{modelId}</b></span>
+            <span>Model: <b class="text-fg font-medium">{selectedEntry.asr_model || modelId}</b></span>
             <span>·</span>
             <span>Duration: <b class="text-fg font-medium">{formatDuration(selectedEntry.duration_ms)}</b></span>
           </div>

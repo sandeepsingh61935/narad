@@ -249,12 +249,6 @@
             <path d="M12 19v3" />
           </svg>
           <span>Narad</span>
-          <span class="header-sep" aria-hidden="true">/</span>
-          <span class="header-view">{getActiveTitle(page.url.pathname)}</span>
-          <span class="stamp {daemonConnected === false ? 'is-disconnected' : ''}" data-od-id="offline-stamp">
-            <i class={daemonConnected === false ? 'dot-warn' : 'dot-ok'}></i>
-            {daemonConnected === false ? 'Daemon offline' : 'Ready · local'}
-          </span>
         </div>
         <div class="window-controls">
           <button
@@ -303,7 +297,6 @@
               <span>{link.label}</span>
             </a>
           {/each}
-          <div class="sidebar-foot" data-model-stamp>{getSidebarFooter(page.url.pathname)}</div>
         </nav>
         <main class="content flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
           {@render children()}

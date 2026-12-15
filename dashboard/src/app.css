@@ -1207,6 +1207,47 @@ button.row {
   flex-wrap: wrap;
 }
 
+.version-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.transcript-wrap {
+  position: relative;
+}
+
+.transcript-wrap .transcript {
+  user-select: text;
+  cursor: text;
+}
+
+.dict-float-btn {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--raised);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  transition: background-color 90ms ease-out;
+}
+
+.dict-float-btn:hover {
+  background: var(--accent);
+  color: var(--bg);
+}
+
 .audio-note,
 .meta-line {
   margin: 4px 0 0;

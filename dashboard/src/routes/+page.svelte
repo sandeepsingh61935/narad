@@ -185,13 +185,17 @@
   let textView = $state<TextView>("final");
   let actionBusy = $state(false);
 
-  // Add-to-dictionary (Custom words) dialog state
+  // Add-to-dictionary (Custom words) dialog & inline selection state
   let dictOpen = $state(false);
   let dictWord = $state("");
   let dictSpoken = $state("");
   let dictError = $state("");
   let dictSaving = $state(false);
   let dictWordEl: HTMLInputElement | null = $state(null);
+  let bodyEl: HTMLElement | null = $state(null);
+  let transcriptWrapEl: HTMLElement | null = $state(null);
+  let selectedTranscriptText = $state("");
+  let floatPos = $state<{ x: number; y: number } | null>(null);
   let pendingDictSelection = "";
 
   // Audio player state
@@ -859,20 +863,62 @@
     }
   }
 
-  function captureDictSelection() {
-    if (typeof window === "undefined") return;
-    pendingDictSelection = window.getSelection()?.toString().trim() ?? "";
+  function clearTranscriptSelection() {
+    selectedTranscriptText = "";
+    floatPos = null;
   }
 
-  function openDictDialog() {
+  function syncTranscriptSelection() {
+    if (typeof window === "undefined" || !bodyEl || !transcriptWrapEl) {
+      clearTranscriptSelection();
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      clearTranscriptSelection();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!bodyEl.contains(range.commonAncestorContainer)) {
+      clearTranscriptSelection();
+      return;
+    }
+    const raw = sel.toString().split(/\r?\n/)[0]?.trim() ?? "";
+    if (!raw) {
+      clearTranscriptSelection();
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const wrapRect = transcriptWrapEl.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) {
+      clearTranscriptSelection();
+      return;
+    }
+    const rawX = rect.left - wrapRect.left + rect.width / 2;
+    const clampedX = Math.max(96, Math.min(Math.max(120, wrapRect.width - 96), rawX));
+    const y = Math.max(4, rect.top - wrapRect.top - 8);
+    selectedTranscriptText = raw;
+    floatPos = { x: clampedX, y };
+  }
+
+  function captureDictSelection() {
+    if (typeof window === "undefined") return;
+    pendingDictSelection =
+      selectedTranscriptText || window.getSelection()?.toString().trim() || "";
+  }
+
+  function openDictDialog(explicitWord?: string) {
     const sel =
+      (explicitWord ?? "").trim() ||
       pendingDictSelection ||
+      selectedTranscriptText ||
       (typeof window !== "undefined" ? window.getSelection()?.toString().trim() ?? "" : "");
     pendingDictSelection = "";
     dictWord = sel.split(/\r?\n/)[0]?.trim() ?? "";
     dictSpoken = "";
     dictError = "";
     dictOpen = true;
+    clearTranscriptSelection();
     setTimeout(() => dictWordEl?.focus(), 0);
   }
 
@@ -978,7 +1024,9 @@
 
   onMount(() => {
     void loadHistory(true);
+    document.addEventListener("selectionchange", syncTranscriptSelection);
     return () => {
+      document.removeEventListener("selectionchange", syncTranscriptSelection);
       if (searchDebounce) {
         clearTimeout(searchDebounce);
         searchDebounce = null;
@@ -1093,15 +1141,6 @@
             >
               Delete <span class="kbd">Del</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-quiet"
-              id="add-dict"
-              onmousedown={captureDictSelection}
-              onclick={openDictDialog}
-            >
-              Add to dictionary
-            </button>
           </div>
         </div>
 
@@ -1190,7 +1229,10 @@
               type="button"
               id="show-raw"
               aria-pressed={textView === "raw"}
-              onclick={() => (textView = "raw")}
+              onclick={() => {
+                textView = "raw";
+                clearTranscriptSelection();
+              }}
             >
               Raw audio
             </button>
@@ -1198,28 +1240,70 @@
               type="button"
               id="show-clean"
               aria-pressed={textView === "final"}
-              onclick={() => (textView = "final")}
+              onclick={() => {
+                textView = "final";
+                clearTranscriptSelection();
+              }}
             >
               AI cleaned
             </button>
           </div>
-          <button
-            type="button"
-            class="btn btn-quiet"
-            id="keep"
-            data-od-id="keep-clip"
-            onclick={() => {
-              selectedEntry.audio_path = selectedEntry.audio_path ? null : "/var/tmp/narad/audio.wav";
-              toast(selectedEntry.audio_path ? "Clip retained" : "Clip discarded");
-            }}
-          >
-            {selectedEntry.audio_path ? "Discard clip" : "Keep clip"}
-          </button>
+          <div class="version-actions">
+            <button
+              type="button"
+              class="btn btn-quiet"
+              id="add-dict"
+              onmousedown={captureDictSelection}
+              onclick={() => openDictDialog()}
+            >
+              {selectedTranscriptText
+                ? `Add "${selectedTranscriptText.length > 18 ? selectedTranscriptText.slice(0, 18) + "…" : selectedTranscriptText}" to dictionary`
+                : "Add to dictionary"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-quiet"
+              id="keep"
+              data-od-id="keep-clip"
+              onclick={() => {
+                selectedEntry.audio_path = selectedEntry.audio_path ? null : "/var/tmp/narad/audio.wav";
+                toast(selectedEntry.audio_path ? "Clip retained" : "Clip discarded");
+              }}
+            >
+              {selectedEntry.audio_path ? "Discard clip" : "Keep clip"}
+            </button>
+          </div>
         </div>
 
-        <p class="transcript" id="body" data-od-id="transcript-body">
-          {displayedText}
-        </p>
+        <div class="transcript-wrap" bind:this={transcriptWrapEl}>
+          {#if floatPos && selectedTranscriptText}
+            <button
+              type="button"
+              class="dict-float-btn"
+              style="left: {floatPos.x}px; top: {floatPos.y}px;"
+              onmousedown={(e) => {
+                e.preventDefault();
+                captureDictSelection();
+              }}
+              onclick={() => openDictDialog(selectedTranscriptText)}
+            >
+              + Add "{selectedTranscriptText.length > 22
+                ? `${selectedTranscriptText.slice(0, 22)}…`
+                : selectedTranscriptText}" to dictionary
+            </button>
+          {/if}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <p
+            class="transcript"
+            id="body"
+            data-od-id="transcript-body"
+            bind:this={bodyEl}
+            onmouseup={syncTranscriptSelection}
+            onkeyup={syncTranscriptSelection}
+          >
+            {displayedText}
+          </p>
+        </div>
 
 
 

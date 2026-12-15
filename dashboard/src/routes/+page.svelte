@@ -185,11 +185,14 @@
   let actionBusy = $state(false);
 
   // Audio player state
-  type DecodedClip = { buffer: AudioBuffer; peaks: number[] };
+  type DecodedClip = { buffer: AudioBuffer; peaks: number[]; gain: number };
   const CLIP_CACHE_MAX = 6;
   const clipCache = new Map<number, DecodedClip>();
 
   let isPlaying = $state(false);
+  let isScrubbing = $state(false);
+  let hoverPercent = $state<number | null>(null);
+  let liveEnergy = $state(0);
   let playheadSeconds = $state(0);
   let playheadPercent = $state(0);
   let activeClipPeaks = $state<number[] | null>(null);
@@ -197,6 +200,10 @@
   let playbackTimer: ReturnType<typeof setInterval> | null = null;
   let playbackRaf: number | null = null;
   let audioCtx: AudioContext | null = null;
+  let gainNode: GainNode | null = null;
+  let compressorNode: DynamicsCompressorNode | null = null;
+  let analyserNode: AnalyserNode | null = null;
+  let analyserBuf: Uint8Array<ArrayBuffer> | null = null;
   let activeSource: AudioBufferSourceNode | null = null;
   let playbackStartCtxTime = 0;
   let preloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -233,6 +240,12 @@
   );
 
   const waveBars = $derived(activeClipPeaks ?? WAVE_HEIGHTS);
+  const previewPercent = $derived(isScrubbing ? playheadPercent : hoverPercent);
+  const previewSeconds = $derived.by(() => {
+    if (previewPercent === null || !selectedEntry) return 0;
+    const dur = activeClipDurationSec ?? selectedEntry.duration_ms / 1000;
+    return (previewPercent / 100) * Math.max(0.1, dur);
+  });
 
   function fmtClock(sec: number): string {
     const s = Math.max(0, Math.floor(sec));
@@ -254,20 +267,120 @@
     return "Inserted at cursor";
   }
 
-  function ensureAudioContext(): AudioContext {
+  function ensureAudioChain(): {
+    ctx: AudioContext;
+    compressor: DynamicsCompressorNode;
+    gain: GainNode;
+    analyser: AnalyserNode;
+  } {
     if (!audioCtx) {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtx = new Ctx();
+      compressorNode = audioCtx.createDynamicsCompressor();
+      compressorNode.threshold.value = -14;
+      compressorNode.knee.value = 12;
+      compressorNode.ratio.value = 6;
+      compressorNode.attack.value = 0.003;
+      compressorNode.release.value = 0.14;
+
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = 1.0;
+
+      analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 64;
+      analyserBuf = new Uint8Array(analyserNode.frequencyBinCount);
+
+      compressorNode.connect(gainNode);
+      gainNode.connect(analyserNode);
+      analyserNode.connect(audioCtx.destination);
     }
-    return audioCtx;
+    return {
+      ctx: audioCtx,
+      compressor: compressorNode!,
+      gain: gainNode!,
+      analyser: analyserNode!,
+    };
   }
 
-  function extractWaveformPeaks(buffer: AudioBuffer, bars = 64): number[] {
+  function decodeWavDirect(ctx: AudioContext, bytes: Uint8Array): AudioBuffer | null {
+    if (bytes.byteLength < 44) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (
+      view.getUint32(0, false) !== 0x52494646 || // "RIFF"
+      view.getUint32(8, false) !== 0x57415645    // "WAVE"
+    ) {
+      return null;
+    }
+    let audioFormat = 0;
+    let channels = 0;
+    let sampleRate = 0;
+    let bitsPerSample = 0;
+    let dataOffset = -1;
+    let dataSize = 0;
+
+    let offset = 12;
+    while (offset + 8 <= bytes.byteLength) {
+      const chunkId = view.getUint32(offset, false);
+      const chunkSize = view.getUint32(offset + 4, true);
+      const bodyStart = offset + 8;
+      if (chunkId === 0x666d7420 && bodyStart + 16 <= bytes.byteLength) {
+        // "fmt "
+        audioFormat = view.getUint16(bodyStart, true);
+        channels = view.getUint16(bodyStart + 2, true);
+        sampleRate = view.getUint32(bodyStart + 4, true);
+        bitsPerSample = view.getUint16(bodyStart + 14, true);
+      } else if (chunkId === 0x64617461) {
+        // "data"
+        dataOffset = bodyStart;
+        dataSize = Math.min(chunkSize, bytes.byteLength - bodyStart);
+        break;
+      }
+      offset = bodyStart + chunkSize + (chunkSize & 1);
+    }
+
+    if (
+      (audioFormat !== 1 && audioFormat !== 3) ||
+      channels < 1 ||
+      sampleRate < 8000 ||
+      dataOffset < 0 ||
+      dataSize <= 0
+    ) {
+      return null;
+    }
+
+    const bytesPerSample = bitsPerSample / 8;
+    const frameCount = Math.floor(dataSize / (channels * bytesPerSample));
+    if (frameCount <= 0) return null;
+
+    const buffer = ctx.createBuffer(channels, frameCount, sampleRate);
+    for (let ch = 0; ch < channels; ch++) {
+      const out = buffer.getChannelData(ch);
+      for (let i = 0; i < frameCount; i++) {
+        const pos = dataOffset + (i * channels + ch) * bytesPerSample;
+        if (audioFormat === 1 && bitsPerSample === 16) {
+          out[i] = view.getInt16(pos, true) / 32768;
+        } else if (audioFormat === 3 && bitsPerSample === 32) {
+          out[i] = view.getFloat32(pos, true);
+        } else if (audioFormat === 1 && bitsPerSample === 32) {
+          out[i] = view.getInt32(pos, true) / 2147483648;
+        } else {
+          return null;
+        }
+      }
+    }
+    return buffer;
+  }
+
+  function extractWaveformPeaksAndGain(
+    buffer: AudioBuffer,
+    bars = 64,
+  ): { peaks: number[]; gain: number } {
     const channel = buffer.getChannelData(0);
     const total = channel.length;
-    if (total === 0) return WAVE_HEIGHTS;
+    if (total === 0) return { peaks: WAVE_HEIGHTS, gain: 1.0 };
     const step = Math.max(1, Math.floor(total / bars));
     const raw: number[] = [];
+    let globalSumSq = 0;
     for (let i = 0; i < bars; i++) {
       const start = Math.floor((i / bars) * total);
       const end = Math.min(total, start + step);
@@ -278,12 +391,17 @@
         if (v > peak) peak = v;
         sumSq += v * v;
       }
+      globalSumSq += sumSq;
       const rms = Math.sqrt(sumSq / Math.max(1, end - start));
       raw.push(rms * 0.65 + peak * 0.35);
     }
+    const globalRms = Math.sqrt(globalSumSq / total);
+    // Boost quiet mic recordings (~ -36 dBFS) up toward -14 dBFS conversational speech level
+    const gain = globalRms > 0.0005 ? Math.max(1.0, Math.min(16.0, 0.22 / globalRms)) : 4.0;
     const sorted = [...raw].sort((a, b) => a - b);
     const norm = Math.max(0.015, sorted[Math.floor(sorted.length * 0.96)] || 0.05);
-    return raw.map((v) => Math.max(12, Math.min(100, Math.round((v / norm) * 92 + 8))));
+    const peaks = raw.map((v) => Math.max(12, Math.min(100, Math.round((v / norm) * 90 + 10))));
+    return { peaks, gain };
   }
 
   async function loadClip(id: number): Promise<DecodedClip> {
@@ -291,10 +409,11 @@
     if (cached) return cached;
     const bytes = await invoke<number[]>("read_audio", { id });
     const u8 = new Uint8Array(bytes);
-    const ctx = ensureAudioContext();
-    const buffer = await ctx.decodeAudioData(u8.buffer.slice(0));
-    const peaks = extractWaveformPeaks(buffer, 64);
-    const clip = { buffer, peaks };
+    const { ctx } = ensureAudioChain();
+    const direct = decodeWavDirect(ctx, u8);
+    const buffer = direct ?? (await ctx.decodeAudioData(u8.buffer.slice(0)));
+    const { peaks, gain } = extractWaveformPeaksAndGain(buffer, 64);
+    const clip = { buffer, peaks, gain };
     if (clipCache.size >= CLIP_CACHE_MAX) {
       const oldestKey = clipCache.keys().next().value;
       if (oldestKey !== undefined) clipCache.delete(oldestKey);
@@ -338,8 +457,9 @@
     }, 180);
   });
 
-  function stopAudio() {
+  function stopAudio(suspendCtx = true) {
     isPlaying = false;
+    liveEnergy = 0;
     if (playbackTimer != null) {
       clearInterval(playbackTimer);
       playbackTimer = null;
@@ -357,10 +477,13 @@
         src.disconnect();
       } catch {}
     }
+    if (suspendCtx && audioCtx && audioCtx.state === "running") {
+      void audioCtx.suspend().catch(() => {});
+    }
   }
 
   function startWebAudioSource(clip: DecodedClip, startOffset: number) {
-    const ctx = ensureAudioContext();
+    const { ctx, compressor, gain, analyser } = ensureAudioChain();
     if (activeSource) {
       activeSource.onended = null;
       try {
@@ -368,11 +491,12 @@
         activeSource.disconnect();
       } catch {}
     }
+    gain.gain.setValueAtTime(clip.gain, ctx.currentTime);
     const durationSec = Math.max(0.1, clip.buffer.duration);
     const clampedOffset = Math.max(0, Math.min(durationSec - 0.02, startOffset));
     const source = ctx.createBufferSource();
     source.buffer = clip.buffer;
-    source.connect(ctx.destination);
+    source.connect(compressor);
     activeSource = source;
     playbackStartCtxTime = ctx.currentTime - clampedOffset;
 
@@ -390,6 +514,13 @@
       const elapsed = Math.min(durationSec, Math.max(0, ctx.currentTime - playbackStartCtxTime));
       playheadSeconds = elapsed;
       playheadPercent = Math.min(100, (elapsed / durationSec) * 100);
+      if (analyserBuf) {
+        analyser.getByteFrequencyData(analyserBuf);
+        let sum = 0;
+        const bins = Math.min(16, analyserBuf.length);
+        for (let i = 0; i < bins; i++) sum += analyserBuf[i];
+        liveEnergy = Math.min(1, sum / (bins * 180));
+      }
       if (elapsed < durationSec) {
         playbackRaf = requestAnimationFrame(tick);
       }
@@ -398,16 +529,11 @@
     playbackRaf = requestAnimationFrame(tick);
   }
 
-  async function togglePlayAudio() {
+  async function playFromOffset(offsetSec: number) {
     if (!selectedEntry || !selectedEntry.audio_path) return;
-    if (isPlaying) {
-      stopAudio();
-      return;
-    }
-
     if (isTauri()) {
       try {
-        const ctx = ensureAudioContext();
+        const { ctx } = ensureAudioChain();
         if (ctx.state === "suspended") {
           await ctx.resume();
         }
@@ -415,7 +541,9 @@
         activeClipPeaks = clip.peaks;
         activeClipDurationSec = clip.buffer.duration;
         const startOffset =
-          playheadSeconds >= clip.buffer.duration - 0.05 ? 0 : playheadSeconds;
+          offsetSec >= clip.buffer.duration - 0.05 ? 0 : Math.max(0, offsetSec);
+        playheadSeconds = startOffset;
+        playheadPercent = (startOffset / Math.max(0.1, clip.buffer.duration)) * 100;
         isPlaying = true;
         startWebAudioSource(clip, startOffset);
       } catch (e) {
@@ -428,9 +556,14 @@
 
     // Non-Tauri web preview simulator
     const durationSec = Math.max(1, selectedEntry.duration_ms / 1000);
+    const startOffset = offsetSec >= durationSec - 0.05 ? 0 : Math.max(0, offsetSec);
+    playheadSeconds = startOffset;
+    playheadPercent = (startOffset / durationSec) * 100;
     isPlaying = true;
+    if (playbackTimer != null) clearInterval(playbackTimer);
     playbackTimer = setInterval(() => {
       playheadSeconds += 0.05;
+      liveEnergy = 0.35 + Math.abs(Math.sin(playheadSeconds * 7)) * 0.55;
       if (playheadSeconds >= durationSec) {
         playheadSeconds = 0;
         playheadPercent = 0;
@@ -441,19 +574,69 @@
     }, 50);
   }
 
-  function scrubAudio(event: MouseEvent) {
+  async function togglePlayAudio() {
     if (!selectedEntry || !selectedEntry.audio_path) return;
-    const target = event.currentTarget as HTMLElement;
-    const rect = target.getBoundingClientRect();
+    if (isPlaying) {
+      stopAudio();
+      return;
+    }
+    await playFromOffset(playheadSeconds);
+  }
+
+  function pointerFraction(event: PointerEvent, el: HTMLElement): number {
+    const rect = el.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+  }
+
+  function handleScrubPointerDown(event: PointerEvent) {
+    if (!selectedEntry || !selectedEntry.audio_path || event.button !== 0) return;
+    event.preventDefault();
+    const el = event.currentTarget as HTMLElement;
+    el.setPointerCapture(event.pointerId);
+    isScrubbing = true;
+    stopAudio(false);
+    const fraction = pointerFraction(event, el);
     const durationSec = Math.max(0.1, activeClipDurationSec ?? selectedEntry.duration_ms / 1000);
-    const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    playheadSeconds = fraction * durationSec;
     playheadPercent = fraction * 100;
-    if (isPlaying && isTauri()) {
-      const cached = clipCache.get(selectedEntry.id);
-      if (cached) {
-        startWebAudioSource(cached, playheadSeconds);
-      }
+    playheadSeconds = fraction * durationSec;
+    hoverPercent = playheadPercent;
+  }
+
+  function handleScrubPointerMove(event: PointerEvent) {
+    if (!selectedEntry || !selectedEntry.audio_path) return;
+    const el = event.currentTarget as HTMLElement;
+    const fraction = pointerFraction(event, el);
+    hoverPercent = fraction * 100;
+    if (isScrubbing) {
+      const durationSec = Math.max(0.1, activeClipDurationSec ?? selectedEntry.duration_ms / 1000);
+      playheadPercent = fraction * 100;
+      playheadSeconds = fraction * durationSec;
+    }
+  }
+
+  function handleScrubPointerUp(event: PointerEvent) {
+    if (!isScrubbing) return;
+    const el = event.currentTarget as HTMLElement;
+    try {
+      el.releasePointerCapture(event.pointerId);
+    } catch {}
+    isScrubbing = false;
+    if (selectedEntry?.audio_path) {
+      const fraction = pointerFraction(event, el);
+      const durationSec = Math.max(0.1, activeClipDurationSec ?? selectedEntry.duration_ms / 1000);
+      playheadPercent = fraction * 100;
+      playheadSeconds = fraction * durationSec;
+      void playFromOffset(playheadSeconds);
+    }
+  }
+
+  function handleScrubPointerCancel() {
+    isScrubbing = false;
+  }
+
+  function handleScrubPointerLeave() {
+    if (!isScrubbing) {
+      hoverPercent = null;
     }
   }
 
@@ -838,25 +1021,44 @@
               </svg>
             {/if}
           </button>
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="playhead-wrap" id="scrub" onclick={scrubAudio}>
+          <div
+            class="playhead-wrap {isScrubbing ? 'is-scrubbing' : ''}"
+            id="scrub"
+            onpointerdown={handleScrubPointerDown}
+            onpointermove={handleScrubPointerMove}
+            onpointerup={handleScrubPointerUp}
+            onpointercancel={handleScrubPointerCancel}
+            onpointerleave={handleScrubPointerLeave}
+          >
+            {#if previewPercent !== null && selectedEntry.audio_path}
+              <span class="scrub-tooltip" style="left: {previewPercent}%">
+                {fmtClock(previewSeconds)}
+              </span>
+            {/if}
+            {#if hoverPercent !== null && !isScrubbing && selectedEntry.audio_path}
+              <i class="scrub-hover-line" style="left: {hoverPercent}%"></i>
+            {/if}
             <div class="wave {isPlaying ? 'is-playing' : ''}" id="wave" data-od-id="detail-wave">
               {#each waveBars as h, i}
                 {@const barPct = ((i + 0.5) / waveBars.length) * 100}
-                {@const isPlayed = playheadPercent > 0 && barPct <= playheadPercent}
-                {@const isCurrent = isPlaying && Math.abs(barPct - playheadPercent) <= 2.2}
+                {@const isPlayed = (playheadPercent > 0 || isScrubbing) && barPct <= playheadPercent}
+                {@const dist = Math.abs(barPct - playheadPercent)}
+                {@const proximity = (isPlaying || isScrubbing) ? Math.max(0, 1 - dist / 6.5) : 0}
+                {@const barScale = 1 + proximity * (isScrubbing ? 0.28 : 0.14 + liveEnergy * 0.42)}
                 <i
-                  class="{isPlayed ? 'is-played' : ''} {isCurrent ? 'is-current' : ''}"
-                  style="--h: {h};"
+                  class="{isPlayed ? 'is-played' : ''} {proximity > 0.55 ? 'is-hot' : ''}"
+                  style="--h: {h}; {proximity > 0.02 ? `transform: scaleY(${barScale.toFixed(3)});` : ''}"
                 ></i>
               {/each}
             </div>
             <i
               class="playhead"
               id="playhead"
-              style="left: {playheadPercent}%; display: {isPlaying || playheadPercent > 0 ? 'block' : 'none'}"
-            ></i>
+              style="left: {playheadPercent}%; display: {isPlaying || isScrubbing || playheadPercent > 0 ? 'block' : 'none'}"
+            >
+              <span class="playhead-knob"></span>
+            </i>
           </div>
           <span class="mono small" id="clock">
             {selectedEntry.audio_path

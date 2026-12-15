@@ -219,6 +219,80 @@
     <div class="bg-surface-container-low rounded-xl overflow-hidden flex flex-col border border-outline-variant/30">
       <div class="p-4 flex items-center justify-between gap-4">
         <div class="flex flex-col min-w-0">
+          <label class="font-body-default text-body-default text-on-surface" for="delivery-mode">
+            Delivery mode
+          </label>
+          <span class="font-body-muted text-body-muted text-on-surface-variant">
+            Stream words to cursor while speaking, or transcribe in one batch on Stop.
+          </span>
+        </div>
+        <select
+          id="delivery-mode"
+          class="bg-surface-container-high text-on-surface font-body-default text-body-default px-3 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+          bind:value={config.audio.delivery_mode}
+          disabled={!loaded}
+          onchange={commit}
+        >
+          <option value="streaming_live">Live streaming</option>
+          <option value="batch_on_stop">Batch on Stop</option>
+        </select>
+      </div>
+      <div class="h-px bg-surface-container-high w-full"></div>
+      <div class="p-4 flex items-center justify-between gap-4">
+        <div class="flex flex-col min-w-0">
+          <span class="font-body-default text-body-default text-on-surface">Live preview with offline models</span>
+          <span class="font-body-muted text-body-muted text-on-surface-variant">
+            Pair offline engines (Parakeet, Whisper) with lightweight Zipformer for instant cursor text.
+          </span>
+        </div>
+        <button
+          id="streaming-live-preview"
+          aria-checked={config.audio.streaming_live_preview}
+          aria-label="Live preview with offline models"
+          class="w-11 h-6 {config.audio.streaming_live_preview ? 'bg-primary-container' : 'bg-surface-container-highest'} rounded-full relative p-0.5 transition-colors cursor-pointer flex items-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-surface-container disabled:opacity-50 disabled:cursor-not-allowed"
+          role="switch"
+          type="button"
+          disabled={!loaded || config.audio.delivery_mode !== "streaming_live"}
+          onclick={() => {
+            config.audio.streaming_live_preview = !config.audio.streaming_live_preview;
+            commit();
+          }}
+        >
+          <span
+            class="w-5 h-5 {config.audio.streaming_live_preview ? 'bg-on-primary-container translate-x-5' : 'bg-outline translate-x-0'} rounded-full shadow transition-transform flex items-center justify-center"
+          >
+            {#if config.audio.streaming_live_preview}
+              <span class="material-symbols-outlined text-[12px] text-primary" aria-hidden="true">check</span>
+            {/if}
+          </span>
+        </button>
+      </div>
+      <div class="h-px bg-surface-container-high w-full"></div>
+      <div class="p-4 flex items-center justify-between gap-4">
+        <div class="flex flex-col min-w-0">
+          <label class="font-body-default text-body-default text-on-surface" for="fallback-typing-strategy">
+            Non-IME live typing strategy
+          </label>
+          <span class="font-body-muted text-body-muted text-on-surface-variant">
+            Used when the target window does not support IBus pre-edit (terminals, XWayland).
+          </span>
+        </div>
+        <select
+          id="fallback-typing-strategy"
+          class="bg-surface-container-high text-on-surface font-body-default text-body-default px-3 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+          bind:value={config.audio.fallback_typing_strategy}
+          disabled={!loaded || config.audio.delivery_mode !== "streaming_live"}
+          onchange={commit}
+        >
+          <option value="local_agreement">Word-by-word (LocalAgreement-2)</option>
+          <option value="endpoint_phrase">End-of-phrase commits</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="bg-surface-container-low rounded-xl overflow-hidden flex flex-col border border-outline-variant/30">
+      <div class="p-4 flex items-center justify-between gap-4">
+        <div class="flex flex-col min-w-0">
           <span class="font-body-default text-body-default text-on-surface">Wake word</span>
           <span class="font-body-muted text-body-muted text-on-surface-variant">
             Listen for 'Hey Narad' in background. Keeps microphone open.

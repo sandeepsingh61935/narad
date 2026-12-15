@@ -29,6 +29,11 @@ export type DashboardConfig = {
     input_target: string;
     /** RNNoise before VAD/ASR (FR-AUD-5). Off until the user turns it on. */
     noise_suppression: boolean;
+    continuous_mode: boolean;
+    unattended_silence_secs: number;
+    delivery_mode: "streaming_live" | "batch_on_stop";
+    streaming_live_preview: boolean;
+    fallback_typing_strategy: "local_agreement" | "endpoint_phrase";
   };
   general: {
     active_mode: string;
@@ -79,6 +84,11 @@ export function defaultConfig(): DashboardConfig {
       max_duration_secs: 300,
       input_target: "",
       noise_suppression: false,
+      continuous_mode: true,
+      unattended_silence_secs: 30,
+      delivery_mode: "streaming_live",
+      streaming_live_preview: true,
+      fallback_typing_strategy: "local_agreement",
     },
     general: {
       active_mode: "plain",

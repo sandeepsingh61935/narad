@@ -97,6 +97,22 @@ export function prepareConfigForSave(config: ConfigDraft): PreparedConfig {
         ...config.audio,
         input_target: config.audio.input_target.trim(),
         noise_suppression: config.audio.noise_suppression === true,
+        continuous_mode: config.audio.continuous_mode !== false,
+        unattended_silence_secs:
+          typeof config.audio.unattended_silence_secs === "number" &&
+          Number.isFinite(config.audio.unattended_silence_secs) &&
+          config.audio.unattended_silence_secs >= 0
+            ? Math.round(config.audio.unattended_silence_secs)
+            : 30,
+        delivery_mode:
+          config.audio.delivery_mode === "batch_on_stop"
+            ? "batch_on_stop"
+            : "streaming_live",
+        streaming_live_preview: config.audio.streaming_live_preview !== false,
+        fallback_typing_strategy:
+          config.audio.fallback_typing_strategy === "endpoint_phrase"
+            ? "endpoint_phrase"
+            : "local_agreement",
       },
       general: {
         active_mode,

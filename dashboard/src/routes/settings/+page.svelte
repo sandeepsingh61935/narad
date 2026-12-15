@@ -558,6 +558,63 @@
     <div class="group section-gap">
       <div class="row">
         <span class="row-main">
+          <span class="row-title">Delivery timing</span>
+          <span class="row-sub">Stream words to your cursor in real time, or transcribe in one batch on Stop.</span>
+        </span>
+        <div class="select-wrap min-w-[180px]">
+          <select
+            class="input"
+            bind:value={config.audio.delivery_mode}
+            onchange={commit}
+          >
+            <option value="streaming_live">Live streaming</option>
+            <option value="batch_on_stop">Batch on Stop</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <span class="row-main">
+          <span class="row-title">Live preview with offline models</span>
+          <span class="row-sub">Pair Parakeet/Whisper with lightweight Zipformer so words stream while speaking.</span>
+        </span>
+        <button
+          type="button"
+          class="switch"
+          id="sw-streaming-preview"
+          role="switch"
+          aria-checked={config.audio.streaming_live_preview}
+          aria-label="Live preview with offline models"
+          disabled={config.audio.delivery_mode !== "streaming_live"}
+          onclick={() => {
+            config.audio.streaming_live_preview = !config.audio.streaming_live_preview;
+            commit();
+          }}
+        >
+          <i></i>
+        </button>
+      </div>
+
+      <div class="row">
+        <span class="row-main">
+          <span class="row-title">Non-IME typing strategy</span>
+          <span class="row-sub">How live text types into terminals or windows without IBus pre-edit support.</span>
+        </span>
+        <div class="select-wrap min-w-[210px]">
+          <select
+            class="input"
+            bind:value={config.audio.fallback_typing_strategy}
+            disabled={config.audio.delivery_mode !== "streaming_live"}
+            onchange={commit}
+          >
+            <option value="local_agreement">Word-by-word (LocalAgreement-2)</option>
+            <option value="endpoint_phrase">End-of-phrase commits</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <span class="row-main">
           <span class="row-title">Default dictation preset</span>
           <span class="row-sub">Transformation applied to spoken transcripts.</span>
         </span>

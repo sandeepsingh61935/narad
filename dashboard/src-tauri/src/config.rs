@@ -128,6 +128,7 @@ impl Default for ActivationConfig {
     }
 }
 
+/// Audio preferences. Mirrors `naradd` `AudioConfig` so a settings save preserves daemon streaming keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -140,6 +141,36 @@ pub struct AudioConfig {
     pub input_target: String,
     /// RNNoise before VAD/ASR (FR-AUD-5). Off until the user turns it on.
     pub noise_suppression: bool,
+    #[serde(default = "default_continuous_mode")]
+    pub continuous_mode: bool,
+    #[serde(default = "default_unattended_silence_secs")]
+    pub unattended_silence_secs: u32,
+    #[serde(default = "default_delivery_mode")]
+    pub delivery_mode: String,
+    #[serde(default = "default_streaming_live_preview")]
+    pub streaming_live_preview: bool,
+    #[serde(default = "default_fallback_typing_strategy")]
+    pub fallback_typing_strategy: String,
+}
+
+fn default_continuous_mode() -> bool {
+    true
+}
+
+fn default_unattended_silence_secs() -> u32 {
+    30
+}
+
+fn default_delivery_mode() -> String {
+    "streaming_live".to_string()
+}
+
+fn default_streaming_live_preview() -> bool {
+    true
+}
+
+fn default_fallback_typing_strategy() -> String {
+    "local_agreement".to_string()
 }
 
 impl Default for AudioConfig {
@@ -150,6 +181,11 @@ impl Default for AudioConfig {
             max_duration_secs: 300,
             input_target: String::new(),
             noise_suppression: false,
+            continuous_mode: default_continuous_mode(),
+            unattended_silence_secs: default_unattended_silence_secs(),
+            delivery_mode: default_delivery_mode(),
+            streaming_live_preview: default_streaming_live_preview(),
+            fallback_typing_strategy: default_fallback_typing_strategy(),
         }
     }
 }
@@ -503,5 +539,34 @@ project_dirs = ["/home/u/proj"]
         let text = toml::to_string_pretty(&loaded).expect("serialize");
         let again: DashboardConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again.context, loaded.context);
+    }
+
+    #[test]
+    fn streaming_delivery_fields_default_and_round_trip() {
+        let cfg = DashboardConfig::default();
+        assert!(cfg.audio.continuous_mode);
+        assert_eq!(cfg.audio.unattended_silence_secs, 30);
+        assert_eq!(cfg.audio.delivery_mode, "streaming_live");
+        assert!(cfg.audio.streaming_live_preview);
+        assert_eq!(cfg.audio.fallback_typing_strategy, "local_agreement");
+
+        let raw = r#"
+[audio]
+continuous_mode = false
+unattended_silence_secs = 45
+delivery_mode = "batch_on_stop"
+streaming_live_preview = false
+fallback_typing_strategy = "endpoint_phrase"
+"#;
+        let loaded: DashboardConfig = toml::from_str(raw).expect("parse");
+        assert!(!loaded.audio.continuous_mode);
+        assert_eq!(loaded.audio.unattended_silence_secs, 45);
+        assert_eq!(loaded.audio.delivery_mode, "batch_on_stop");
+        assert!(!loaded.audio.streaming_live_preview);
+        assert_eq!(loaded.audio.fallback_typing_strategy, "endpoint_phrase");
+
+        let text = toml::to_string_pretty(&loaded).expect("serialize");
+        let again: DashboardConfig = toml::from_str(&text).expect("reparse");
+        assert_eq!(again.audio, loaded.audio);
     }
 }

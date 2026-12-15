@@ -6,6 +6,7 @@ pub mod cleanup;
 pub mod config;
 pub mod context;
 pub mod denoise;
+pub mod extensions;
 pub mod hardware;
 pub mod history_days;
 pub mod hotkeys;

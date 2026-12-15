@@ -156,6 +156,46 @@ impl Default for ActivationConfig {
     }
 }
 
+/// Controls whether dictation inserts text continuously while speaking or once at Stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationDeliveryMode {
+    StreamingLive,
+    BatchOnStop,
+}
+
+impl Default for DictationDeliveryMode {
+    fn default() -> Self {
+        Self::StreamingLive
+    }
+}
+
+/// Strategy for apps that lack an active IBus pre-edit input context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackTypingStrategy {
+    LocalAgreement,
+    EndpointPhrase,
+}
+
+impl Default for FallbackTypingStrategy {
+    fn default() -> Self {
+        Self::LocalAgreement
+    }
+}
+
+fn default_delivery_mode() -> DictationDeliveryMode {
+    DictationDeliveryMode::StreamingLive
+}
+
+fn default_streaming_live_preview() -> bool {
+    true
+}
+
+fn default_fallback_typing_strategy() -> FallbackTypingStrategy {
+    FallbackTypingStrategy::LocalAgreement
+}
+
 /// Recording cues and limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +218,15 @@ pub struct AudioConfig {
     /// Unattended continuous silence timeout in seconds (safety failsafe).
     #[serde(default = "default_unattended_silence_secs")]
     pub unattended_silence_secs: u32,
+    /// Live real-time word streaming vs batch-on-stop dictation delivery.
+    #[serde(default = "default_delivery_mode")]
+    pub delivery_mode: DictationDeliveryMode,
+    /// Keep lightweight streaming Tier-1 preview loaded alongside offline models.
+    #[serde(default = "default_streaming_live_preview")]
+    pub streaming_live_preview: bool,
+    /// Fallback live typing strategy when IBus pre-edit is unsupported/inactive.
+    #[serde(default = "default_fallback_typing_strategy")]
+    pub fallback_typing_strategy: FallbackTypingStrategy,
 }
 
 fn default_continuous_mode() -> bool {
@@ -198,6 +247,9 @@ impl Default for AudioConfig {
             noise_suppression: false,
             continuous_mode: true,
             unattended_silence_secs: 30,
+            delivery_mode: default_delivery_mode(),
+            streaming_live_preview: default_streaming_live_preview(),
+            fallback_typing_strategy: default_fallback_typing_strategy(),
         }
     }
 }
@@ -667,6 +719,43 @@ wake_word_phrase = "hey assistant"
         let text = toml::to_string_pretty(&defaults).expect("serialize");
         let again: NaradConfig = toml::from_str(&text).expect("parse");
         assert_eq!(again.context, defaults.context);
+    }
+
+    #[test]
+    fn streaming_delivery_config_defaults_and_round_trips() {
+        // Legacy [audio] without new keys still parses and defaults to real-time live streaming.
+        let legacy = r#"
+[audio]
+sounds_enabled = false
+auto_stop_silence_secs = 4
+"#;
+        let legacy_cfg: NaradConfig = toml::from_str(legacy).expect("parse legacy");
+        assert_eq!(
+            legacy_cfg.audio.delivery_mode,
+            DictationDeliveryMode::StreamingLive
+        );
+        assert!(legacy_cfg.audio.streaming_live_preview);
+        assert_eq!(
+            legacy_cfg.audio.fallback_typing_strategy,
+            FallbackTypingStrategy::LocalAgreement
+        );
+
+        let custom = r#"
+[audio]
+delivery_mode = "batch_on_stop"
+streaming_live_preview = false
+fallback_typing_strategy = "endpoint_phrase"
+"#;
+        let parsed: NaradConfig = toml::from_str(custom).expect("parse custom");
+        assert_eq!(parsed.audio.delivery_mode, DictationDeliveryMode::BatchOnStop);
+        assert!(!parsed.audio.streaming_live_preview);
+        assert_eq!(
+            parsed.audio.fallback_typing_strategy,
+            FallbackTypingStrategy::EndpointPhrase
+        );
+        let serialized = toml::to_string_pretty(&parsed).expect("serialize");
+        let again: NaradConfig = toml::from_str(&serialized).expect("reparse");
+        assert_eq!(again.audio, parsed.audio);
     }
 }
 

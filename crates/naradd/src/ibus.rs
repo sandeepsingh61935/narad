@@ -5,10 +5,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tokio::sync::{mpsc, RwLock as AsyncRwLock};
+use tracing::{debug, info};
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{Array, Dict, OwnedObjectPath, OwnedValue, Signature, StructureBuilder, Value};
+use zbus::{interface, Connection};
 
 /// Post-commit dwell window for passive diff-match observation (FR-VOC-3, ADR-0012).
 pub const DWELL_SECS: f32 = 5.0;
@@ -732,6 +738,593 @@ impl IbusEngineState {
     }
 }
 
+/// IBus `UpdatePreeditText` mode: clear draft if focus leaves without commit.
+pub const IBUS_ENGINE_PREEDIT_CLEAR: u32 = 0;
+/// IBus modifier state bit indicating key release event (ignored on interception).
+pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
+/// Default D-Bus path returned by `org.freedesktop.IBus.Factory::CreateEngine`.
+pub const IBUS_FACTORY_PATH: &str = "/org/freedesktop/IBus/Factory";
+/// Object path prefix for Narad's live IBus engine instance.
+pub const IBUS_ENGINE_PATH_PREFIX: &str = "/org/freedesktop/IBus/Engine/Narad";
+
+/// Events emitted by the live IBus D-Bus Engine back to `PipelineHandle`.
+#[derive(Debug, Clone)]
+pub enum IbusHostEvent {
+    FocusIn,
+    FocusOut,
+    Capabilities(u32),
+    SurroundingText {
+        text: String,
+        cursor_pos: u32,
+        anchor_pos: u32,
+    },
+    PhysicalKey {
+        action: PhysicalKeyAction,
+        keyval: u32,
+        keycode: u32,
+        state: u32,
+    },
+}
+
+fn empty_ibus_attrs() -> Dict<'static, 'static> {
+    Dict::new(&Signature::Str, &Signature::Variant)
+}
+
+/// Serialize `IBusText` `(sa{sv}sv)` wrapped as a `zvariant::OwnedValue` (`v`).
+pub fn serialize_ibus_text(text: &str, underline: Option<(u32, u32)>) -> Result<OwnedValue> {
+    let mut attr_array = Array::new(&Signature::Variant);
+    if let Some((start, end)) = underline {
+        if end > start {
+            let attr_struct = StructureBuilder::new()
+                .add_field("IBusAttribute")
+                .append_field(Value::from(empty_ibus_attrs()))
+                .add_field(IBUS_ATTR_TYPE_UNDERLINE)
+                .add_field(IBUS_ATTR_UNDERLINE_SINGLE)
+                .add_field(start)
+                .add_field(end)
+                .build()?;
+            attr_array.append(Value::Value(Box::new(Value::Structure(attr_struct))))?;
+        }
+    }
+
+    let attr_list = StructureBuilder::new()
+        .add_field("IBusAttrList")
+        .append_field(Value::from(empty_ibus_attrs()))
+        .append_field(Value::from(attr_array))
+        .build()?;
+
+    let ibus_text = StructureBuilder::new()
+        .add_field("IBusText")
+        .append_field(Value::from(empty_ibus_attrs()))
+        .add_field(text)
+        .add_field(Value::Structure(attr_list))
+        .build()?;
+
+    OwnedValue::try_from(Value::Structure(ibus_text)).map_err(Into::into)
+}
+
+/// Extract plain string from an incoming serialized `IBusText` variant `(sa{sv}sv)`.
+pub fn deserialize_ibus_text_plain(val: &Value<'_>) -> Option<String> {
+    let inner = match val {
+        Value::Value(boxed) => boxed.as_ref(),
+        other => other,
+    };
+    let Value::Structure(s) = inner else {
+        return None;
+    };
+    let fields = s.fields();
+    let text_field = fields.get(2)?;
+    match text_field {
+        Value::Str(s) => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// Serialize `IBusComponent` `(sa{sv}ssssssssavav)` for `org.freedesktop.IBus.RegisterComponent`.
+pub fn serialize_ibus_component(exec_path: &str) -> Result<OwnedValue> {
+    let engine_desc = StructureBuilder::new()
+        .add_field("IBusEngineDesc")
+        .append_field(Value::from(empty_ibus_attrs()))
+        .add_field(IBUS_ENGINE_NAME)
+        .add_field("Narad Voice Typing")
+        .add_field("Local real-time streaming voice typing")
+        .add_field("en")
+        .add_field("Apache-2.0")
+        .add_field("Narad Team")
+        .add_field("audio-input-microphone")
+        .add_field("default")
+        .add_field(99u32)
+        .add_field("")
+        .add_field("")
+        .add_field("")
+        .add_field("")
+        .add_field("")
+        .add_field("0.0.1")
+        .add_field("narad")
+        .add_field("")
+        .build()?;
+
+    let observed_paths = Array::new(&Signature::Variant);
+    let mut engines = Array::new(&Signature::Variant);
+    engines.append(Value::Value(Box::new(Value::Structure(engine_desc))))?;
+
+    let component = StructureBuilder::new()
+        .add_field("IBusComponent")
+        .append_field(Value::from(empty_ibus_attrs()))
+        .add_field(IBUS_COMPONENT_NAME)
+        .add_field("Narad Voice Typing Component")
+        .add_field("0.0.1")
+        .add_field("Apache-2.0")
+        .add_field("Narad Team")
+        .add_field("https://narad.dev")
+        .add_field(exec_path)
+        .add_field("narad")
+        .append_field(Value::from(observed_paths))
+        .append_field(Value::from(engines))
+        .build()?;
+
+    OwnedValue::try_from(Value::Structure(component)).map_err(Into::into)
+}
+
+/// Parse `IBUS_ADDRESS=...` line from an `~/.config/ibus/bus/*` session file.
+pub fn parse_ibus_address_file(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("IBUS_ADDRESS=") {
+            let addr = rest.trim().trim_matches('\'').trim_matches('"');
+            if !addr.is_empty() {
+                return Some(addr.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Discover the active user's private `ibus-daemon` D-Bus socket address.
+pub fn discover_ibus_address() -> Option<String> {
+    if let Ok(addr) = std::env::var("IBUS_ADDRESS") {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(bus_dir) = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/ibus/bus"))
+    {
+        if let Ok(entries) = fs::read_dir(&bus_dir) {
+            let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if !path.is_file() {
+                        return None;
+                    }
+                    let modified = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((modified, path))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, path) in candidates {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Some(addr) = parse_ibus_address_file(&raw) {
+                        return Some(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("ibus").arg("address").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() && s != "(null)" {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Runtime handle driving live `org.freedesktop.IBus.Engine` D-Bus signals and tracking focus.
+#[derive(Clone)]
+pub struct IbusBridgeHandle {
+    conn: Arc<AsyncRwLock<Option<Connection>>>,
+    engine_path: Arc<RwLock<Option<OwnedObjectPath>>>,
+    focused: Arc<AtomicBool>,
+    capabilities: Arc<AtomicU32>,
+    engine_state: Arc<Mutex<IbusEngineState>>,
+    event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<IbusHostEvent>>>>,
+    next_engine_seq: Arc<AtomicU64>,
+}
+
+impl Default for IbusBridgeHandle {
+    fn default() -> Self {
+        Self::new(Arc::new(Mutex::new(IbusEngineState::new())))
+    }
+}
+
+impl IbusBridgeHandle {
+    pub fn new(engine_state: Arc<Mutex<IbusEngineState>>) -> Self {
+        Self {
+            conn: Arc::new(AsyncRwLock::new(None)),
+            engine_path: Arc::new(RwLock::new(None)),
+            focused: Arc::new(AtomicBool::new(false)),
+            capabilities: Arc::new(AtomicU32::new(
+                IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_COMMIT_TEXT | IBUS_CAP_SURROUNDING_TEXT,
+            )),
+            engine_state,
+            event_tx: Arc::new(Mutex::new(None)),
+            next_engine_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn set_event_sender(&self, tx: mpsc::UnboundedSender<IbusHostEvent>) {
+        if let Ok(mut g) = self.event_tx.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    fn send_event(&self, ev: IbusHostEvent) {
+        if let Ok(g) = self.event_tx.lock() {
+            if let Some(tx) = g.as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    /// True when IBus daemon created Narad's engine AND a pre-edit-capable field is focused.
+    pub fn is_focused_with_preedit(&self) -> bool {
+        if !self.focused.load(Ordering::SeqCst) {
+            return false;
+        }
+        let has_engine = self.engine_path.read().map(|p| p.is_some()).unwrap_or(false);
+        if !has_engine {
+            return false;
+        }
+        let caps = self.capabilities.load(Ordering::SeqCst);
+        let terminal = self
+            .engine_state
+            .lock()
+            .map(|s| s.is_terminal)
+            .unwrap_or(false);
+        !terminal && is_ime_supported(caps)
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused.load(Ordering::SeqCst)
+    }
+
+    pub fn capabilities(&self) -> u32 {
+        self.capabilities.load(Ordering::SeqCst)
+    }
+
+    /// Emit `UpdatePreeditText` (or clear when `visible == false`) over IBus D-Bus.
+    pub async fn emit_preedit(&self, text: &str, cursor_pos: u32, visible: bool) -> Result<bool> {
+        let Some(conn) = self.conn.read().await.clone() else {
+            return Ok(false);
+        };
+        let Some(path) = self.engine_path.read().ok().and_then(|g| g.clone()) else {
+            return Ok(false);
+        };
+
+        let char_len = text.chars().count() as u32;
+        let underline = (visible && char_len > 0).then_some((0, char_len));
+        let payload = serialize_ibus_text(if visible { text } else { "" }, underline)?;
+        let iface_ref = conn
+            .object_server()
+            .interface::<_, NaradIbusEngine>(&path)
+            .await
+            .context("lookup NaradIbusEngine interface")?;
+        let emitter = iface_ref.signal_emitter();
+        NaradIbusEngine::update_preedit_text(
+            emitter,
+            Value::from(payload),
+            cursor_pos.min(char_len),
+            visible && char_len > 0,
+            IBUS_ENGINE_PREEDIT_CLEAR,
+        )
+        .await
+        .context("emit UpdatePreeditText")?;
+        Ok(true)
+    }
+
+    /// Hide active IBus pre-edit and emit `CommitText` over IBus D-Bus.
+    pub async fn emit_commit(&self, text: &str) -> Result<bool> {
+        if text.is_empty() {
+            return self.emit_preedit("", 0, false).await.map(|_| false);
+        }
+        let Some(conn) = self.conn.read().await.clone() else {
+            return Ok(false);
+        };
+        let Some(path) = self.engine_path.read().ok().and_then(|g| g.clone()) else {
+            return Ok(false);
+        };
+
+        let iface_ref = conn
+            .object_server()
+            .interface::<_, NaradIbusEngine>(&path)
+            .await
+            .context("lookup NaradIbusEngine interface")?;
+        let emitter = iface_ref.signal_emitter();
+
+        let empty_payload = serialize_ibus_text("", None)?;
+        let _ = NaradIbusEngine::update_preedit_text(
+            emitter,
+            Value::from(empty_payload),
+            0,
+            false,
+            IBUS_ENGINE_PREEDIT_CLEAR,
+        )
+        .await;
+
+        let commit_payload = serialize_ibus_text(text, None)?;
+        NaradIbusEngine::commit_text(emitter, Value::from(commit_payload))
+            .await
+            .context("emit CommitText")?;
+        Ok(true)
+    }
+}
+
+struct NaradIbusFactory {
+    bridge: IbusBridgeHandle,
+}
+
+#[interface(name = "org.freedesktop.IBus.Factory")]
+impl NaradIbusFactory {
+    async fn create_engine(&self, name: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+        if !name.is_empty() && name != IBUS_ENGINE_NAME {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unknown engine '{name}'"
+            )));
+        }
+        let id = self.bridge.next_engine_seq.fetch_add(1, Ordering::SeqCst);
+        let path_str = format!("{IBUS_ENGINE_PATH_PREFIX}/{id}");
+        let obj_path = OwnedObjectPath::try_from(path_str)
+            .map_err(|e| zbus::fdo::Error::Failed(format!("invalid engine path: {e}")))?;
+
+        if let Some(conn) = self.bridge.conn.read().await.clone() {
+            let engine = NaradIbusEngine {
+                bridge: self.bridge.clone(),
+            };
+            conn.object_server()
+                .at(&obj_path, engine)
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(format!("serve engine: {e}")))?;
+        }
+        if let Ok(mut g) = self.bridge.engine_path.write() {
+            *g = Some(obj_path.clone());
+        }
+        info!(path = %obj_path.as_str(), "created live IBus engine instance");
+        Ok(obj_path)
+    }
+}
+
+pub struct NaradIbusEngine {
+    bridge: IbusBridgeHandle,
+}
+
+#[interface(name = "org.freedesktop.IBus.Engine")]
+impl NaradIbusEngine {
+    async fn focus_in(&self) {
+        self.bridge.focused.store(true, Ordering::SeqCst);
+        self.bridge.send_event(IbusHostEvent::FocusIn);
+    }
+
+    async fn focus_in_id(&self, _object_path: &str, _client: &str) {
+        self.bridge.focused.store(true, Ordering::SeqCst);
+        self.bridge.send_event(IbusHostEvent::FocusIn);
+    }
+
+    async fn focus_out(&self) {
+        self.bridge.focused.store(false, Ordering::SeqCst);
+        self.bridge.send_event(IbusHostEvent::FocusOut);
+    }
+
+    async fn focus_out_id(&self, _object_path: &str) {
+        self.bridge.focused.store(false, Ordering::SeqCst);
+        self.bridge.send_event(IbusHostEvent::FocusOut);
+    }
+
+    async fn enable(&self) {
+        self.bridge.focused.store(true, Ordering::SeqCst);
+    }
+
+    async fn disable(&self) {
+        self.bridge.focused.store(false, Ordering::SeqCst);
+    }
+
+    async fn reset(&self) {
+        if let Ok(mut st) = self.bridge.engine_state.lock() {
+            st.hide_preedit();
+        }
+    }
+
+    async fn set_capabilities(&self, caps: u32) {
+        self.bridge.capabilities.store(caps, Ordering::SeqCst);
+        if let Ok(mut st) = self.bridge.engine_state.lock() {
+            st.set_capabilities(caps);
+        }
+        self.bridge.send_event(IbusHostEvent::Capabilities(caps));
+    }
+
+    async fn set_cursor_location(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+    async fn set_surrounding_text(&self, text: Value<'_>, cursor_pos: u32, anchor_pos: u32) {
+        let plain = deserialize_ibus_text_plain(&text).unwrap_or_default();
+        if let Ok(mut st) = self.bridge.engine_state.lock() {
+            st.set_surrounding_text(&plain, cursor_pos, anchor_pos);
+        }
+        self.bridge.send_event(IbusHostEvent::SurroundingText {
+            text: plain,
+            cursor_pos,
+            anchor_pos,
+        });
+    }
+
+    async fn process_key_event(
+        &self,
+        keyval: u32,
+        keycode: u32,
+        state: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> bool {
+        if (state & IBUS_RELEASE_MASK) != 0 {
+            return false;
+        }
+        let action = if let Ok(mut st) = self.bridge.engine_state.lock() {
+            st.handle_physical_key(keyval, keycode, state)
+        } else {
+            PhysicalKeyAction::PassThrough
+        };
+
+        self.bridge.send_event(IbusHostEvent::PhysicalKey {
+            action: action.clone(),
+            keyval,
+            keycode,
+            state,
+        });
+
+        match action {
+            PhysicalKeyAction::PassThrough => false,
+            PhysicalKeyAction::CommittedPreeditAndPassThrough { committed_text } => {
+                if let Ok(empty) = serialize_ibus_text("", None) {
+                    let _ = Self::update_preedit_text(
+                        &emitter,
+                        Value::from(empty),
+                        0,
+                        false,
+                        IBUS_ENGINE_PREEDIT_CLEAR,
+                    )
+                    .await;
+                }
+                if let Ok(payload) = serialize_ibus_text(&committed_text, None) {
+                    let _ = Self::commit_text(&emitter, Value::from(payload)).await;
+                }
+                false
+            }
+            PhysicalKeyAction::WordRewind { remaining_preedit } => {
+                let char_len = remaining_preedit.chars().count() as u32;
+                let visible = char_len > 0;
+                if let Ok(payload) = serialize_ibus_text(
+                    &remaining_preedit,
+                    visible.then_some((0, char_len)),
+                ) {
+                    let _ = Self::update_preedit_text(
+                        &emitter,
+                        Value::from(payload),
+                        char_len,
+                        visible,
+                        IBUS_ENGINE_PREEDIT_CLEAR,
+                    )
+                    .await;
+                }
+                true
+            }
+            PhysicalKeyAction::DiscardedPreedit => {
+                if let Ok(empty) = serialize_ibus_text("", None) {
+                    let _ = Self::update_preedit_text(
+                        &emitter,
+                        Value::from(empty),
+                        0,
+                        false,
+                        IBUS_ENGINE_PREEDIT_CLEAR,
+                    )
+                    .await;
+                }
+                true
+            }
+        }
+    }
+
+    async fn property_activate(&self, _name: &str, _state: u32) {}
+    async fn property_show(&self, _name: &str) {}
+    async fn property_hide(&self, _name: &str) {}
+    async fn candidate_clicked(&self, _index: u32, _button: u32, _state: u32) {}
+    async fn page_up(&self) {}
+    async fn page_down(&self) {}
+    async fn cursor_up(&self) {}
+    async fn cursor_down(&self) {}
+
+    #[zbus(signal)]
+    async fn commit_text(emitter: &SignalEmitter<'_>, text: Value<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn update_preedit_text(
+        emitter: &SignalEmitter<'_>,
+        text: Value<'_>,
+        cursor_pos: u32,
+        visible: bool,
+        mode: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn forward_key_event(
+        emitter: &SignalEmitter<'_>,
+        keyval: u32,
+        keycode: u32,
+        state: u32,
+    ) -> zbus::Result<()>;
+}
+
+/// Connect to the session `ibus-daemon`, serve `org.freedesktop.IBus.Factory` + `Engine`,
+/// and register Narad dynamically so `ibus list-engine` sees `"narad"`.
+pub async fn start_ibus_bridge(bridge: IbusBridgeHandle) -> Result<()> {
+    let Some(addr) = discover_ibus_address() else {
+        debug!("IBus socket address unavailable; skipping live IBus engine registration");
+        return Ok(());
+    };
+
+    let default_path = OwnedObjectPath::try_from(format!("{IBUS_ENGINE_PATH_PREFIX}/1"))?;
+    let factory = NaradIbusFactory {
+        bridge: bridge.clone(),
+    };
+    let initial_engine = NaradIbusEngine {
+        bridge: bridge.clone(),
+    };
+
+    let conn = zbus::connection::Builder::address(addr.as_str())
+        .with_context(|| format!("connect to IBus address {addr}"))?
+        .name(IBUS_COMPONENT_NAME)
+        .context("claim org.freedesktop.IBus.Narad on IBus bus")?
+        .serve_at(IBUS_FACTORY_PATH, factory)
+        .context("export org.freedesktop.IBus.Factory")?
+        .serve_at(&default_path, initial_engine)
+        .context("export initial NaradIbusEngine")?
+        .build()
+        .await
+        .context("build IBus D-Bus connection")?;
+
+    {
+        let mut g = bridge.conn.write().await;
+        *g = Some(conn.clone());
+    }
+    if let Ok(mut g) = bridge.engine_path.write() {
+        *g = Some(default_path);
+    }
+
+    let exe_str = std::env::current_exe()
+        .map(|p| format!("{} --ibus", p.to_string_lossy()))
+        .unwrap_or_else(|_| "/usr/bin/naradd --ibus".to_string());
+    let component = serialize_ibus_component(&exe_str)?;
+
+    let proxy = zbus::Proxy::new(&conn, "org.freedesktop.IBus", "/org/freedesktop/IBus", "org.freedesktop.IBus")
+        .await
+        .context("connect org.freedesktop.IBus proxy")?;
+    proxy
+        .call_method("RegisterComponent", &(Value::from(component),))
+        .await
+        .context("org.freedesktop.IBus.RegisterComponent")?;
+
+    info!(address = %addr, engine = IBUS_ENGINE_NAME, "registered live Narad IBus engine component");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1596,60 @@ mod tests {
         assert!(!is_printable_key(0xffe1)); // Shift_L
         assert!(!is_printable_key(0xffe3)); // Control_L
         assert!(!is_printable_key(0xff51)); // Left Arrow
+    }
+
+    #[test]
+    fn test_ibus_text_wire_serialization_and_roundtrip() {
+        let val = serialize_ibus_text("hello live", Some((0, 10))).expect("serialize");
+        assert_eq!(val.value_signature().to_string(), "(sa{sv}sv)");
+        let plain = deserialize_ibus_text_plain(&Value::from(val)).expect("decode text");
+        assert_eq!(plain, "hello live");
+
+        let empty = serialize_ibus_text("", None).expect("serialize empty");
+        assert_eq!(empty.value_signature().to_string(), "(sa{sv}sv)");
+        assert_eq!(
+            deserialize_ibus_text_plain(&Value::from(empty)).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn test_ibus_component_wire_signature() {
+        let comp = serialize_ibus_component("/usr/bin/naradd --ibus").expect("serialize component");
+        assert_eq!(comp.value_signature().to_string(), "(sa{sv}ssssssssavav)");
+    }
+
+    #[test]
+    fn test_parse_ibus_address_file() {
+        let raw = r#"
+# IBus session bus
+IBUS_ADDRESS=unix:path=/tmp/dbus-test,guid=1234
+IBUS_DAEMON_PID=999
+"#;
+        assert_eq!(
+            parse_ibus_address_file(raw).as_deref(),
+            Some("unix:path=/tmp/dbus-test,guid=1234")
+        );
+        assert!(parse_ibus_address_file("# empty\nFOO=bar\n").is_none());
+    }
+
+    #[test]
+    fn test_ibus_bridge_focus_and_capability_gating() {
+        let state = Arc::new(Mutex::new(IbusEngineState::new()));
+        let bridge = IbusBridgeHandle::new(Arc::clone(&state));
+        assert!(!bridge.is_focused_with_preedit());
+
+        // Set engine path + focus + preedit capability
+        *bridge.engine_path.write().unwrap() =
+            Some(OwnedObjectPath::try_from("/org/freedesktop/IBus/Engine/Narad/1").unwrap());
+        bridge.focused.store(true, Ordering::SeqCst);
+        bridge
+            .capabilities
+            .store(IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_COMMIT_TEXT, Ordering::SeqCst);
+        assert!(bridge.is_focused_with_preedit());
+
+        // Raw terminal disables pre-edit even when focused
+        state.lock().unwrap().set_terminal(true);
+        assert!(!bridge.is_focused_with_preedit());
     }
 }

@@ -113,7 +113,8 @@ struct PipelineInner {
     two_tier: Mutex<Option<TwoTierAsrEngine>>,
     /// Test/CI injectable Tier-2 clause decoder (takes precedence when set).
     tier2_override: Mutex<Option<Tier2ClauseFn>>,
-    ibus_engine: Mutex<crate::ibus::IbusEngineState>,
+    ibus_engine: Arc<Mutex<crate::ibus::IbusEngineState>>,
+    ibus_bridge: crate::ibus::IbusBridgeHandle,
     wake_spotter: Mutex<Option<WakeWordSpotter>>,
     last_activity: Mutex<Instant>,
     conn: OnceLock<Connection>,
@@ -253,6 +254,8 @@ impl PipelineHandle {
             measurements: 0,
             measured_at_ms: 0,
         };
+        let ibus_engine = Arc::new(Mutex::new(crate::ibus::IbusEngineState::new()));
+        let ibus_bridge = crate::ibus::IbusBridgeHandle::new(Arc::clone(&ibus_engine));
         Self {
             inner: Arc::new(PipelineInner {
                 config: config.clone(),
@@ -287,7 +290,8 @@ impl PipelineHandle {
                 online_asr: Mutex::new(online_asr),
                 two_tier: Mutex::new(two_tier),
                 tier2_override: Mutex::new(None),
-                ibus_engine: Mutex::new(crate::ibus::IbusEngineState::new()),
+                ibus_engine,
+                ibus_bridge,
                 wake_spotter: Mutex::new(wake_spotter),
                 last_activity: Mutex::new(Instant::now()),
                 conn: OnceLock::new(),
@@ -816,6 +820,11 @@ impl PipelineHandle {
             .lock()
             .map(|e| e.clone())
             .unwrap_or_default()
+    }
+
+    /// Live IBus D-Bus bridge handle.
+    pub fn ibus_bridge(&self) -> crate::ibus::IbusBridgeHandle {
+        self.inner.ibus_bridge.clone()
     }
 
     /// Set surrounding text context on the active IBus engine (ADR-0004).

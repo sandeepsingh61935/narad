@@ -48,7 +48,11 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive(Level::INFO.into()))
         .init();
 
+    let is_ibus_spawn = std::env::args().any(|a| a == "--ibus");
     if exit_if_already_running().await? {
+        if is_ibus_spawn {
+            info!("naradd already running; exiting --ibus spawn");
+        }
         return Ok(());
     }
 
@@ -127,6 +131,13 @@ async fn main() -> Result<()> {
         .context("start D-Bus connection")?;
 
     pipeline.set_connection(conn.clone());
+
+    let ibus_bridge = pipeline.ibus_bridge();
+    tokio::spawn(async move {
+        if let Err(err) = ibus::start_ibus_bridge(ibus_bridge).await {
+            warn!(error = %err, "live IBus bridge initialization failed; non-IBus fallback remains active");
+        }
+    });
 
     info!(
         service = SERVICE_NAME,

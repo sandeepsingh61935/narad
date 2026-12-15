@@ -1123,11 +1123,15 @@ pub fn format_streaming_punctuation(text: &str) -> String {
 
     while i < tokens.len() {
         let token = tokens[i];
-        let lower = token.to_ascii_lowercase();
+        let lower = token
+            .trim_matches(|c: char| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'))
+            .to_ascii_lowercase();
 
         // Check 2-word tokens first: "question mark", "exclamation mark"
         if let Some(next_tok) = tokens.get(i + 1) {
-            let next_lower = next_tok.to_ascii_lowercase();
+            let next_lower = next_tok
+                .trim_matches(|c: char| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'))
+                .to_ascii_lowercase();
             if lower == "question" && next_lower == "mark" {
                 pop_trailing_punctuation(&mut result);
                 result.push('?');

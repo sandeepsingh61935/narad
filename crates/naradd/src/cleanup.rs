@@ -321,7 +321,9 @@ fn strip_fillers_line(raw: &str) -> String {
         return String::new();
     }
 
-    let word_fillers = ["um", "uh", "er", "ah", "basically"];
+    let word_fillers = [
+        "um", "uh", "er", "ah", "mm", "hmm", "mhm", "mm-hmm", "uh-huh", "basically",
+    ];
     let signoff_keywords = SIGNOFF_KEYWORDS;
     let mut filtered_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -382,19 +384,52 @@ fn strip_fillers(raw: &str) -> String {
     }
 }
 
-/// Remove consecutive duplicate words from a single line.
+/// Remove consecutive duplicate 1-word and unpunctuated 2-word stutters from a single line.
 fn remove_repetitions_line(text: &str) -> String {
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    let mut result: Vec<&str> = Vec::new();
-    for tok in tokens {
-        let core = tok.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        if let Some(prev) = result.last() {
-            let prev_core = prev.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-            if !core.is_empty() && core == prev_core {
+    let mut result: Vec<&str> = Vec::with_capacity(tokens.len());
+    let core = |t: &str| {
+        t.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let has_trailing_break = |t: &str| matches!(t.chars().last(), Some('.' | '?' | '!' | ',' | ';' | ':'));
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let cur = core(tokens[i]);
+        if result.len() >= 2 && i + 1 < tokens.len() {
+            let prev2 = result[result.len() - 2];
+            let prev1 = result[result.len() - 1];
+            let next_tok = tokens[i + 1];
+            if !has_trailing_break(prev2) && !has_trailing_break(prev1) {
+                let c2 = core(prev2);
+                let c1 = core(prev1);
+                let n1 = core(next_tok);
+                if !c2.is_empty() && !c1.is_empty() && c2 == cur && c1 == n1 {
+                    if has_trailing_break(next_tok) {
+                        if let Some(slot) = result.last_mut() {
+                            *slot = next_tok;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(prev) = result.last().copied() {
+            let prev_core = core(prev);
+            if !cur.is_empty() && cur == prev_core && !has_trailing_break(prev) {
+                if has_trailing_break(tokens[i]) {
+                    if let Some(slot) = result.last_mut() {
+                        *slot = tokens[i];
+                    }
+                }
+                i += 1;
                 continue;
             }
         }
-        result.push(tok);
+        result.push(tokens[i]);
+        i += 1;
     }
     result.join(" ")
 }
@@ -1314,6 +1349,12 @@ mod tests {
         assert_eq!(res_rep.text, "We need to talk.");
         assert!(res_rep.applied);
         assert!(!res_rep.flagged);
+
+        let raw_hesitation = "Mm. I still I still agree. Mm-hmm.";
+        let res_plain = apply_cleanup(raw_hesitation, "plain");
+        assert_eq!(res_plain.text, raw_hesitation);
+        let res_clean = apply_cleanup(raw_hesitation, "clean");
+        assert_eq!(res_clean.text, "I still agree.");
     }
 
     #[test]

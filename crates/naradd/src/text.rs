@@ -492,6 +492,7 @@ enum Event {
     Period,
     Comma,
     Question,
+    Exclamation,
     Colon,
     Semicolon,
     Dash,
@@ -499,6 +500,24 @@ enum Event {
     Scratch,
     /// A case phrase ended the previous segment. A bare phrase adds nothing.
     Boundary,
+}
+
+/// If `raw` represents only a standalone spoken punctuation command (e.g. `"Question mark."`),
+/// return its symbol so cross-pause callers can attach it onto the prior committed sentence.
+pub fn extract_standalone_punctuation(raw: &str) -> Option<&'static str> {
+    let events = parse_events(raw);
+    if events.len() != 1 {
+        return None;
+    }
+    match events[0] {
+        Event::Period => Some("."),
+        Event::Comma => Some(","),
+        Event::Question => Some("?"),
+        Event::Exclamation => Some("!"),
+        Event::Colon => Some(":"),
+        Event::Semicolon => Some(";"),
+        _ => None,
+    }
 }
 
 fn parse_literals(text: &str) -> Vec<Event> {
@@ -560,6 +579,7 @@ fn parse_events(raw: &str) -> Vec<Event> {
                 Command::Period => Event::Period,
                 Command::Comma => Event::Comma,
                 Command::Question => Event::Question,
+                Command::Exclamation => Event::Exclamation,
                 Command::Colon => Event::Colon,
                 Command::Semicolon => Event::Semicolon,
                 Command::Dash => Event::Dash,
@@ -750,6 +770,7 @@ fn render(events: &[Event]) -> String {
             Event::Period => out.apply(Command::Period),
             Event::Comma => out.apply(Command::Comma),
             Event::Question => out.apply(Command::Question),
+            Event::Exclamation => out.apply(Command::Exclamation),
             Event::Colon => out.apply(Command::Colon),
             Event::Semicolon => out.apply(Command::Semicolon),
             Event::Dash => out.apply(Command::Dash),
@@ -767,6 +788,7 @@ enum Command {
     Period,
     Comma,
     Question,
+    Exclamation,
     Colon,
     Semicolon,
     Dash,
@@ -780,6 +802,7 @@ fn is_punctuation_command(command: &Command) -> bool {
         Command::Period
             | Command::Comma
             | Command::Question
+            | Command::Exclamation
             | Command::Colon
             | Command::Semicolon
             | Command::Dash
@@ -787,15 +810,19 @@ fn is_punctuation_command(command: &Command) -> bool {
     )
 }
 
+fn normalize_command_word(tok: &str) -> String {
+    tok.trim_matches(|c: char| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'))
+        .to_ascii_lowercase()
+}
+
 fn command_at(tokens: &[&str], index: usize) -> Option<(Command, usize)> {
-    let word = tokens[index].to_ascii_lowercase();
-    let next = tokens
-        .get(index + 1)
-        .map(|token| token.to_ascii_lowercase());
+    let word = normalize_command_word(tokens[index]);
+    let next = tokens.get(index + 1).map(|token| normalize_command_word(token));
     match (word.as_str(), next.as_deref()) {
         ("new", Some("line")) => Some((Command::NewLine, 2)),
         ("new", Some("paragraph")) => Some((Command::NewParagraph, 2)),
         ("question", Some("mark")) => Some((Command::Question, 2)),
+        ("exclamation", Some("mark")) => Some((Command::Exclamation, 2)),
         ("scratch", Some("that")) => Some((Command::Scratch, 2)),
         ("em", Some("dash")) => Some((Command::EmDash, 2)),
         ("long", Some("dash")) => Some((Command::EmDash, 2)),
@@ -837,6 +864,7 @@ impl Output {
             Command::Period => self.punct('.'),
             Command::Comma => self.punct(','),
             Command::Question => self.punct('?'),
+            Command::Exclamation => self.punct('!'),
             Command::Colon => self.punct(':'),
             Command::Semicolon => self.punct(';'),
             Command::Dash => self.punct('-'),
@@ -851,6 +879,12 @@ impl Output {
             // start a new segment and a following scratch can pop this boundary.
             self.scratch_again = false;
             return;
+        }
+        while self
+            .open
+            .ends_with(|c: char| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'))
+        {
+            self.open.pop();
         }
         self.open.push(mark);
         self.close("");
@@ -1213,5 +1247,18 @@ mod tests {
             apply_commands_in_mode("let x colon i32 semicolon", "code"),
             "let x: i32;"
         );
+    }
+
+    #[test]
+    fn auto_punctuated_spoken_commands_and_standalone_detection() {
+        assert_eq!(apply_commands("Mm-hmm. Question mark."), "Mm-hmm?");
+        assert_eq!(apply_commands("Hello world. Question mark."), "Hello world?");
+        assert_eq!(apply_commands("Look out. Exclamation mark."), "Look out!");
+        assert_eq!(apply_commands("The colonial period."), "The colonial period.");
+        assert_eq!(extract_standalone_punctuation("Question mark."), Some("?"));
+        assert_eq!(extract_standalone_punctuation("Period."), Some("."));
+        assert_eq!(extract_standalone_punctuation("Exclamation mark!"), Some("!"));
+        assert_eq!(extract_standalone_punctuation("literal question mark"), None);
+        assert_eq!(extract_standalone_punctuation("hello question mark"), None);
     }
 }

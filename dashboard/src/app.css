@@ -1086,11 +1086,11 @@ button.row {
 .player {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   margin: 0 18px;
-  padding: 8px 12px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -1098,8 +1098,9 @@ button.row {
 .wave {
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 36px;
+  justify-content: space-between;
+  gap: 3px;
+  height: 38px;
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -1107,16 +1108,24 @@ button.row {
 
 .wave i {
   flex: 1;
+  min-width: 2px;
+  max-width: 4px;
   height: calc(var(--h, 20) * 1%);
   max-height: 100%;
-  min-height: 2px;
-  border-radius: 1px;
-  background: #8e8c89;
+  min-height: 3px;
+  border-radius: 999px;
+  background: rgba(240, 238, 235, 0.22);
   transform-origin: center;
+  transition: background-color 80ms linear, transform 120ms ease-out;
 }
 
-.wave.is-playing i {
-  animation: eq 680ms ease-in-out infinite;
+.wave i.is-played {
+  background: var(--accent);
+}
+
+.wave.is-playing i.is-current {
+  background: #8cc2ff;
+  transform: scaleY(1.16);
 }
 
 .playhead-wrap {
@@ -1128,11 +1137,15 @@ button.row {
 
 .playhead {
   position: absolute;
-  top: -4px;
-  bottom: -4px;
-  width: 1px;
-  background: var(--fg);
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(53, 132, 228, 0.65);
   left: 0;
+  pointer-events: none;
 }
 
 .version-row {

@@ -185,12 +185,21 @@
   let actionBusy = $state(false);
 
   // Audio player state
+  type DecodedClip = { buffer: AudioBuffer; peaks: number[] };
+  const CLIP_CACHE_MAX = 6;
+  const clipCache = new Map<number, DecodedClip>();
+
   let isPlaying = $state(false);
   let playheadSeconds = $state(0);
   let playheadPercent = $state(0);
+  let activeClipPeaks = $state<number[] | null>(null);
+  let activeClipDurationSec = $state<number | null>(null);
   let playbackTimer: ReturnType<typeof setInterval> | null = null;
-  let currentAudio: HTMLAudioElement | null = null;
-  let currentAudioUrl: string | null = null;
+  let playbackRaf: number | null = null;
+  let audioCtx: AudioContext | null = null;
+  let activeSource: AudioBufferSourceNode | null = null;
+  let playbackStartCtxTime = 0;
+  let preloadTimer: ReturnType<typeof setTimeout> | null = null;
   let searchDebounce: ReturnType<typeof setTimeout> | null = null;
   let metaLoaded = false;
 
@@ -223,6 +232,8 @@
       : displayedText.trim().split(/\s+/).length,
   );
 
+  const waveBars = $derived(activeClipPeaks ?? WAVE_HEIGHTS);
+
   function fmtClock(sec: number): string {
     const s = Math.max(0, Math.floor(sec));
     return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
@@ -243,20 +254,148 @@
     return "Inserted at cursor";
   }
 
+  function ensureAudioContext(): AudioContext {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    return audioCtx;
+  }
+
+  function extractWaveformPeaks(buffer: AudioBuffer, bars = 64): number[] {
+    const channel = buffer.getChannelData(0);
+    const total = channel.length;
+    if (total === 0) return WAVE_HEIGHTS;
+    const step = Math.max(1, Math.floor(total / bars));
+    const raw: number[] = [];
+    for (let i = 0; i < bars; i++) {
+      const start = Math.floor((i / bars) * total);
+      const end = Math.min(total, start + step);
+      let sumSq = 0;
+      let peak = 0;
+      for (let j = start; j < end; j++) {
+        const v = Math.abs(channel[j]);
+        if (v > peak) peak = v;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+      raw.push(rms * 0.65 + peak * 0.35);
+    }
+    const sorted = [...raw].sort((a, b) => a - b);
+    const norm = Math.max(0.015, sorted[Math.floor(sorted.length * 0.96)] || 0.05);
+    return raw.map((v) => Math.max(12, Math.min(100, Math.round((v / norm) * 92 + 8))));
+  }
+
+  async function loadClip(id: number): Promise<DecodedClip> {
+    const cached = clipCache.get(id);
+    if (cached) return cached;
+    const bytes = await invoke<number[]>("read_audio", { id });
+    const u8 = new Uint8Array(bytes);
+    const ctx = ensureAudioContext();
+    const buffer = await ctx.decodeAudioData(u8.buffer.slice(0));
+    const peaks = extractWaveformPeaks(buffer, 64);
+    const clip = { buffer, peaks };
+    if (clipCache.size >= CLIP_CACHE_MAX) {
+      const oldestKey = clipCache.keys().next().value;
+      if (oldestKey !== undefined) clipCache.delete(oldestKey);
+    }
+    clipCache.set(id, clip);
+    return clip;
+  }
+
+  $effect(() => {
+    const entry = selectedEntry;
+    if (preloadTimer) {
+      clearTimeout(preloadTimer);
+      preloadTimer = null;
+    }
+    if (!entry || !entry.audio_path || !isTauri()) {
+      activeClipPeaks = null;
+      activeClipDurationSec = null;
+      return;
+    }
+    const cached = clipCache.get(entry.id);
+    if (cached) {
+      activeClipPeaks = cached.peaks;
+      activeClipDurationSec = cached.buffer.duration;
+      return;
+    }
+    activeClipPeaks = null;
+    activeClipDurationSec = null;
+    const targetId = entry.id;
+    preloadTimer = setTimeout(() => {
+      preloadTimer = null;
+      void loadClip(targetId)
+        .then((clip) => {
+          if (selectedEntry?.id === targetId) {
+            activeClipPeaks = clip.peaks;
+            activeClipDurationSec = clip.buffer.duration;
+          }
+        })
+        .catch(() => {
+          // Will surface if user clicks play
+        });
+    }, 180);
+  });
+
   function stopAudio() {
     isPlaying = false;
     if (playbackTimer != null) {
       clearInterval(playbackTimer);
       playbackTimer = null;
     }
-    if (currentAudio) {
-      currentAudio.pause();
-      currentAudio = null;
+    if (playbackRaf != null) {
+      cancelAnimationFrame(playbackRaf);
+      playbackRaf = null;
     }
-    if (currentAudioUrl) {
-      URL.revokeObjectURL(currentAudioUrl);
-      currentAudioUrl = null;
+    if (activeSource) {
+      const src = activeSource;
+      activeSource = null;
+      src.onended = null;
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {}
     }
+  }
+
+  function startWebAudioSource(clip: DecodedClip, startOffset: number) {
+    const ctx = ensureAudioContext();
+    if (activeSource) {
+      activeSource.onended = null;
+      try {
+        activeSource.stop();
+        activeSource.disconnect();
+      } catch {}
+    }
+    const durationSec = Math.max(0.1, clip.buffer.duration);
+    const clampedOffset = Math.max(0, Math.min(durationSec - 0.02, startOffset));
+    const source = ctx.createBufferSource();
+    source.buffer = clip.buffer;
+    source.connect(ctx.destination);
+    activeSource = source;
+    playbackStartCtxTime = ctx.currentTime - clampedOffset;
+
+    source.onended = () => {
+      if (activeSource !== source) return;
+      stopAudio();
+      playheadSeconds = 0;
+      playheadPercent = 0;
+    };
+
+    source.start(0, clampedOffset);
+
+    const tick = () => {
+      if (!isPlaying || activeSource !== source) return;
+      const elapsed = Math.min(durationSec, Math.max(0, ctx.currentTime - playbackStartCtxTime));
+      playheadSeconds = elapsed;
+      playheadPercent = Math.min(100, (elapsed / durationSec) * 100);
+      if (elapsed < durationSec) {
+        playbackRaf = requestAnimationFrame(tick);
+      }
+    };
+    if (playbackRaf != null) cancelAnimationFrame(playbackRaf);
+    playbackRaf = requestAnimationFrame(tick);
   }
 
   async function togglePlayAudio() {
@@ -266,49 +405,55 @@
       return;
     }
 
-    const durationSec = Math.max(1, selectedEntry.duration_ms / 1000);
-    isPlaying = true;
-
     if (isTauri()) {
       try {
-        const bytes = await invoke<number[]>("read_audio", { id: selectedEntry.id });
-        const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
-        const url = URL.createObjectURL(blob);
-        currentAudioUrl = url;
-        const audio = new Audio(url);
-        currentAudio = audio;
-        audio.currentTime = playheadSeconds;
-        audio.onended = () => {
-          stopAudio();
-          playheadSeconds = 0;
-          playheadPercent = 0;
-        };
-        await audio.play();
-      } catch {
-        // Fall back to timer simulator if audio backend isn't available
+        const ctx = ensureAudioContext();
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const clip = await loadClip(selectedEntry.id);
+        activeClipPeaks = clip.peaks;
+        activeClipDurationSec = clip.buffer.duration;
+        const startOffset =
+          playheadSeconds >= clip.buffer.duration - 0.05 ? 0 : playheadSeconds;
+        isPlaying = true;
+        startWebAudioSource(clip, startOffset);
+      } catch (e) {
+        stopAudio();
+        const msg = e instanceof Error ? e.message : String(e);
+        toast(`Audio playback failed: ${msg}`);
       }
+      return;
     }
 
+    // Non-Tauri web preview simulator
+    const durationSec = Math.max(1, selectedEntry.duration_ms / 1000);
+    isPlaying = true;
     playbackTimer = setInterval(() => {
-      playheadSeconds += 0.1;
+      playheadSeconds += 0.05;
       if (playheadSeconds >= durationSec) {
-        playheadSeconds = durationSec;
+        playheadSeconds = 0;
+        playheadPercent = 0;
         stopAudio();
+        return;
       }
       playheadPercent = Math.min(100, (playheadSeconds / durationSec) * 100);
-    }, 100);
+    }, 50);
   }
 
   function scrubAudio(event: MouseEvent) {
     if (!selectedEntry || !selectedEntry.audio_path) return;
     const target = event.currentTarget as HTMLElement;
     const rect = target.getBoundingClientRect();
-    const durationSec = Math.max(1, selectedEntry.duration_ms / 1000);
+    const durationSec = Math.max(0.1, activeClipDurationSec ?? selectedEntry.duration_ms / 1000);
     const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     playheadSeconds = fraction * durationSec;
     playheadPercent = fraction * 100;
-    if (currentAudio) {
-      currentAudio.currentTime = playheadSeconds;
+    if (isPlaying && isTauri()) {
+      const cached = clipCache.get(selectedEntry.id);
+      if (cached) {
+        startWebAudioSource(cached, playheadSeconds);
+      }
     }
   }
 
@@ -545,7 +690,16 @@
         clearTimeout(searchDebounce);
         searchDebounce = null;
       }
+      if (preloadTimer) {
+        clearTimeout(preloadTimer);
+        preloadTimer = null;
+      }
       stopAudio();
+      if (audioCtx) {
+        void audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      clipCache.clear();
     };
   });
 </script>
@@ -688,8 +842,14 @@
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="playhead-wrap" id="scrub" onclick={scrubAudio}>
             <div class="wave {isPlaying ? 'is-playing' : ''}" id="wave" data-od-id="detail-wave">
-              {#each WAVE_HEIGHTS as h, i}
-                <i style="--h: {h}; animation-delay: {(i % 5) * 40}ms"></i>
+              {#each waveBars as h, i}
+                {@const barPct = ((i + 0.5) / waveBars.length) * 100}
+                {@const isPlayed = playheadPercent > 0 && barPct <= playheadPercent}
+                {@const isCurrent = isPlaying && Math.abs(barPct - playheadPercent) <= 2.2}
+                <i
+                  class="{isPlayed ? 'is-played' : ''} {isCurrent ? 'is-current' : ''}"
+                  style="--h: {h};"
+                ></i>
               {/each}
             </div>
             <i
@@ -700,7 +860,7 @@
           </div>
           <span class="mono small" id="clock">
             {selectedEntry.audio_path
-              ? `${fmtClock(playheadSeconds)} / ${fmtClock(selectedEntry.duration_ms / 1000)}`
+              ? `${fmtClock(playheadSeconds)} / ${fmtClock(activeClipDurationSec ?? selectedEntry.duration_ms / 1000)}`
               : "—"}
           </span>
         </div>

@@ -44,8 +44,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { toast } from "$lib/toast.svelte";
+  import { modelDownloads, normalizeModelId, isActiveStatus } from "$lib/model-downloads.svelte";
 
   type ModelInfo = {
     id: string;
@@ -99,21 +99,6 @@
     hasPartial?: boolean;
     partialBytes?: number;
     totalBytes?: number;
-  };
-
-  type DownloadProgress = {
-    modelId: string;
-    repoId: string;
-    status: string;
-    currentFile: string;
-    fileIndex: number;
-    totalFiles: number;
-    bytesDownloaded: number;
-    totalBytes: number;
-    speedBytesPerSec: number;
-    etaSeconds: number | null;
-    pct: number;
-    message: string;
   };
 
   type QuickCatalogItem = {
@@ -250,10 +235,6 @@
   let measuring = $state(false);
   let focusIndex = $state(0);
 
-  // Live download state tracked by real Tauri progress events
-  let activeDownload = $state<DownloadProgress | null>(null);
-  let jobTimer: ReturnType<typeof setInterval> | null = null;
-
   // Autocomplete & Hugging Face Hub search
   let searchQuery = $state("");
   let archFilter = $state("All");
@@ -364,10 +345,6 @@
     if (rtf <= 0.35) return "Fast";
     if (rtf <= 0.8) return "Moderate";
     return "Heavy on CPU";
-  }
-
-  function normalizeModelId(id: string): string {
-    return id.split("/").pop()?.replace(/^sherpa-onnx-/, "") ?? id;
   }
 
   function isModelInstalled(id: string, repoId?: string): boolean {
@@ -579,107 +556,21 @@
     }
   }
 
-  async function startDownload(id: string, repoId?: string) {
-    const cleanId = normalizeModelId(repoId || id);
-    if (activeDownload && activeDownload.status === "downloading") {
-      toast("Pause or finish the active download first");
-      return;
-    }
-    activeDownload = {
-      modelId: cleanId,
-      repoId: repoId || id,
-      status: "resolving",
-      currentFile: "",
-      fileIndex: 0,
-      totalFiles: 0,
-      bytesDownloaded: 0,
-      totalBytes: 0,
-      speedBytesPerSec: 0,
-      etaSeconds: null,
-      pct: 0,
-      message: `Connecting to Hugging Face for ${cleanId}...`,
-    };
-
-    if (isTauri()) {
-      try {
-        await invoke("install_model", { id, repoId: repoId ?? null });
-        activeDownload = null;
-        toast(`${cleanId} downloaded and verified`);
-        await loadState();
-        await searchWeb(searchQuery);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (activeDownload) {
-          activeDownload = {
-            ...activeDownload,
-            status: "paused",
-            speedBytesPerSec: 0,
-            message: msg,
-          };
-        }
-        await loadState();
-        if (!msg.toLowerCase().includes("paused")) {
-          toast(`Download interrupted (${cleanId}) — progress saved`);
-        } else {
-          toast(`Paused ${cleanId} — bytes preserved on disk`);
-        }
-      }
-      return;
-    }
-
-    // Non-Tauri mock progress fallback
-    jobTimer = setInterval(() => {
-      if (!activeDownload) return;
-      const nextPct = Math.min(100, activeDownload.pct + 10);
-      activeDownload = {
-        ...activeDownload,
-        status: "downloading",
-        pct: nextPct,
-        bytesDownloaded: Math.round((nextPct / 100) * 104_000_000),
-        totalBytes: 104_000_000,
-        speedBytesPerSec: 8_400_000,
-        message: "Downloading weights...",
-      };
-      if (nextPct >= 100) {
-        if (jobTimer) clearInterval(jobTimer);
-        jobTimer = null;
-        installedModels = [
-          ...installedModels,
-          { id: cleanId, name: cleanId, architecture: "Whisper", sizeBytes: 104_000_000, isActive: false },
-        ];
-        activeDownload = null;
-        toast(`${cleanId} downloaded`);
-      }
-    }, 180);
+  function startDownload(id: string, repoId?: string) {
+    return modelDownloads.start(id, repoId, (cleanId) => {
+      installedModels = [
+        ...installedModels,
+        { id: cleanId, name: cleanId, architecture: "Whisper", sizeBytes: 104_000_000, isActive: false },
+      ];
+    });
   }
 
-  async function pauseDownload(id: string) {
-    if (jobTimer) {
-      clearInterval(jobTimer);
-      jobTimer = null;
-      activeDownload = null;
-      return;
-    }
-    if (!isTauri()) return;
-    try {
-      await invoke("pause_model_download", { id });
-    } catch (e) {
-      console.warn("Pause failed:", e);
-    }
+  function pauseDownload(id: string) {
+    return modelDownloads.pause(id);
   }
 
-  async function discardPartial(id: string) {
-    if (!isTauri()) return;
-    try {
-      await invoke("discard_partial_download", { id });
-      if (activeDownload?.modelId === normalizeModelId(id)) {
-        activeDownload = null;
-      }
-      await loadState();
-      toast(`Discarded partial files for ${id}`);
-    } catch (e) {
-      console.warn("Discard failed:", e);
-    }
+  function discardPartial(id: string) {
+    return modelDownloads.discard(id);
   }
 
   function findPartialFor(id: string): PartialDownloadInfo | undefined {
@@ -706,20 +597,16 @@
   }
 
   onMount(() => {
-    let unlisten: UnlistenFn | null = null;
+    modelDownloads.ensureListening();
+    const unsubUpdates = modelDownloads.onUpdate(async () => {
+      await loadState();
+      await searchWeb(searchQuery);
+    });
     void loadState();
     void loadInitialCatalog();
 
-    if (isTauri()) {
-      listen<DownloadProgress>("model-download-progress", (event) => {
-        activeDownload = event.payload;
-      }).then((fn) => {
-        unlisten = fn;
-      });
-    }
-
     function onVisibilityChange() {
-      if (!document.hidden && !activeDownload) {
+      if (!document.hidden && !modelDownloads.hasActive()) {
         void loadState();
       }
     }
@@ -727,10 +614,9 @@
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("keydown", handleKeydown);
     return () => {
-      if (jobTimer) clearInterval(jobTimer);
       if (searchDebounce) clearTimeout(searchDebounce);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      unlisten?.();
+      unsubUpdates();
       window.removeEventListener("keydown", handleKeydown);
     };
   });
@@ -861,37 +747,37 @@
   </div>
 
   <!-- 3. Active or Interrupted Downloads (Resumable byte-range manager) -->
-  {#if activeDownload || partials.length > 0}
+  {#if modelDownloads.list.length > 0 || partials.length > 0}
     <h2 class="group-label section-gap">Downloads</h2>
     <div class="group" data-od-id="download-manager">
-      {#if activeDownload}
+      {#each modelDownloads.list as dl (dl.modelId)}
         <div class="dl-card">
           <div class="dl-head">
             <div>
-              <div class="row-title mono">{activeDownload.modelId}</div>
-              <div class="row-sub">{activeDownload.message}</div>
+              <div class="row-title mono">{dl.modelId}</div>
+              <div class="row-sub">{dl.message}</div>
             </div>
             <div class="row-actions">
-              {#if activeDownload.status === "downloading" || activeDownload.status === "resolving"}
+              {#if isActiveStatus(dl.status)}
                 <button
                   type="button"
                   class="btn"
-                  onclick={() => pauseDownload(activeDownload!.modelId)}
+                  onclick={() => pauseDownload(dl.modelId)}
                 >
                   Pause
                 </button>
-              {:else if activeDownload.status === "paused" || activeDownload.status === "failed"}
+              {:else if dl.status === "paused" || dl.status === "failed"}
                 <button
                   type="button"
                   class="btn btn-primary"
-                  onclick={() => startDownload(activeDownload!.modelId, activeDownload!.repoId)}
+                  onclick={() => startDownload(dl.modelId, dl.repoId)}
                 >
                   Resume
                 </button>
                 <button
                   type="button"
                   class="btn btn-quiet btn-danger"
-                  onclick={() => discardPartial(activeDownload!.modelId)}
+                  onclick={() => discardPartial(dl.modelId)}
                 >
                   Discard
                 </button>
@@ -903,36 +789,36 @@
             role="progressbar"
             aria-valuemin="0"
             aria-valuemax="100"
-            aria-valuenow={Math.round(activeDownload.pct)}
-            aria-label="Downloading {activeDownload.modelId}"
+            aria-valuenow={Math.round(dl.pct)}
+            aria-label="Downloading {dl.modelId}"
             data-od-id="download-progress"
           >
-            <b style="width: {Math.max(1, activeDownload.pct)}%;"></b>
+            <b style="width: {Math.max(1, dl.pct)}%;"></b>
           </div>
           <div class="dl-stats mono small muted">
             <span>
-              {formatBytes(activeDownload.bytesDownloaded)}
-              {#if activeDownload.totalBytes > 0}
-                / {formatBytes(activeDownload.totalBytes)} ({activeDownload.pct.toFixed(1)}%)
+              {formatBytes(dl.bytesDownloaded)}
+              {#if dl.totalBytes > 0}
+                / {formatBytes(dl.totalBytes)} ({dl.pct.toFixed(1)}%)
               {/if}
             </span>
             <span>
-              {#if activeDownload.speedBytesPerSec > 0}
-                {formatSpeed(activeDownload.speedBytesPerSec)}
-                {#if activeDownload.etaSeconds}
-                  · {formatEta(activeDownload.etaSeconds)}
+              {#if dl.speedBytesPerSec > 0}
+                {formatSpeed(dl.speedBytesPerSec)}
+                {#if dl.etaSeconds}
+                  · {formatEta(dl.etaSeconds)}
                 {/if}
-              {:else if activeDownload.status === "paused"}
+              {:else if dl.status === "paused"}
                 Bytes preserved — safe to resume anytime
               {:else}
-                {activeDownload.status}
+                {dl.status}
               {/if}
             </span>
           </div>
         </div>
-      {/if}
+      {/each}
 
-      {#each partials.filter((p) => !activeDownload || p.modelId !== activeDownload.modelId) as part (part.modelId)}
+      {#each partials.filter((p) => !modelDownloads.getFor(p.modelId, p.repoId)) as part (part.modelId)}
         <div class="dl-card">
           <div class="dl-head">
             <div>
@@ -1019,6 +905,7 @@
     {/each}
 
     {#each quickCatalogFiltered as qm (qm.id)}
+      {@const dlHere = modelDownloads.getFor(qm.id, qm.repoId)}
       {@const part = findPartialFor(qm.id)}
       <div class="row" role="listitem" data-od-id="model-{qm.id}">
         <div class="row-main">
@@ -1026,7 +913,20 @@
           <div class="row-sub">{qm.size} · {qm.note}</div>
         </div>
         <div class="row-actions">
-          {#if part}
+          {#if dlHere}
+            <span class="mono small muted">{dlHere.pct.toFixed(0)}%</span>
+            {#if isActiveStatus(dlHere.status)}
+              <button type="button" class="btn" onclick={() => pauseDownload(qm.id)}>Pause</button>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-primary"
+                onclick={() => startDownload(qm.id, qm.repoId)}
+              >
+                Resume
+              </button>
+            {/if}
+          {:else if part}
             <button
               type="button"
               class="btn btn-primary"
@@ -1039,7 +939,6 @@
               type="button"
               class="btn"
               data-od-id="download-{qm.id}"
-              disabled={Boolean(activeDownload && activeDownload.status === "downloading")}
               onclick={() => startDownload(qm.id, qm.repoId)}
             >
               Download
@@ -1145,7 +1044,7 @@
   {#if filteredWebModels.length > 0}
     <div class="group" role="list">
       {#each displayedWebModels as wm (wm.repoId)}
-        {@const dlHere = activeDownload?.modelId === wm.id}
+        {@const dlHere = modelDownloads.getFor(wm.id, wm.repoId)}
         {@const part = findPartialFor(wm.id)}
         {@const local = isModelInstalled(wm.id, wm.repoId)}
         {@const isAct = isModelActive(wm.id, wm.repoId)}
@@ -1160,9 +1059,9 @@
             </div>
           </div>
           <div class="row-actions">
-            {#if dlHere && activeDownload}
-              <span class="mono small muted">{activeDownload.pct.toFixed(0)}%</span>
-              {#if activeDownload.status === "downloading"}
+            {#if dlHere}
+              <span class="mono small muted">{dlHere.pct.toFixed(0)}%</span>
+              {#if isActiveStatus(dlHere.status)}
                 <button type="button" class="btn" onclick={() => pauseDownload(wm.id)}>Pause</button>
               {:else}
                 <button
@@ -1196,7 +1095,6 @@
               <button
                 type="button"
                 class="btn"
-                disabled={Boolean(activeDownload && activeDownload.status === "downloading")}
                 onclick={() => startDownload(wm.id, wm.repoId)}
               >
                 Download

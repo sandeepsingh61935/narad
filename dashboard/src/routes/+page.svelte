@@ -190,6 +190,9 @@
   let playheadPercent = $state(0);
   let playbackTimer: ReturnType<typeof setInterval> | null = null;
   let currentAudio: HTMLAudioElement | null = null;
+  let currentAudioUrl: string | null = null;
+  let searchDebounce: ReturnType<typeof setTimeout> | null = null;
+  let metaLoaded = false;
 
   const screen = $derived(
     historyScreen({
@@ -250,6 +253,10 @@
       currentAudio.pause();
       currentAudio = null;
     }
+    if (currentAudioUrl) {
+      URL.revokeObjectURL(currentAudioUrl);
+      currentAudioUrl = null;
+    }
   }
 
   async function togglePlayAudio() {
@@ -267,6 +274,7 @@
         const bytes = await invoke<number[]>("read_audio", { id: selectedEntry.id });
         const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
         const url = URL.createObjectURL(blob);
+        currentAudioUrl = url;
         const audio = new Audio(url);
         currentAudio = audio;
         audio.currentTime = playheadSeconds;
@@ -274,7 +282,6 @@
           stopAudio();
           playheadSeconds = 0;
           playheadPercent = 0;
-          URL.revokeObjectURL(url);
         };
         await audio.play();
       } catch {
@@ -305,7 +312,15 @@
     }
   }
 
-  async function loadHistory() {
+  function scheduleHistorySearch() {
+    if (searchDebounce) clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => {
+      searchDebounce = null;
+      void loadHistory(false);
+    }, 120);
+  }
+
+  async function loadHistory(refreshMeta = false) {
     loading = true;
     const prepared = prepareHistoryFilter({
       query,
@@ -341,17 +356,20 @@
         entries = listed;
         reachable = true;
 
-        try {
-          const config = await invoke<DashboardConfig>("load_config");
-          if (config) {
-            modelId = config.models.asr_english;
-            mode = config.general.active_mode;
+        if (!metaLoaded || refreshMeta) {
+          metaLoaded = true;
+          try {
+            const config = await invoke<DashboardConfig>("load_config");
+            if (config) {
+              modelId = config.models.asr_english;
+              mode = config.general.active_mode;
+            }
+            const status = await invoke<SessionStatus>("session_status");
+            paused = status.paused;
+            mode = status.mode;
+          } catch {
+            // ignore
           }
-          const status = await invoke<SessionStatus>("session_status");
-          paused = status.paused;
-          mode = status.mode;
-        } catch {
-          // ignore
         }
       } else {
         // Local preview seed filtering
@@ -521,7 +539,14 @@
   }
 
   onMount(() => {
-    void loadHistory();
+    void loadHistory(true);
+    return () => {
+      if (searchDebounce) {
+        clearTimeout(searchDebounce);
+        searchDebounce = null;
+      }
+      stopAudio();
+    };
   });
 </script>
 
@@ -551,7 +576,7 @@
             placeholder="Search transcripts"
             aria-label="Search transcripts"
             bind:value={query}
-            oninput={() => void loadHistory()}
+            oninput={scheduleHistorySearch}
           />
           <span class="kbd">/</span>
         </label>

@@ -180,9 +180,25 @@ struct CachedCatalog {
 }
 
 static REPO_CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
+static HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 fn repo_cache() -> &'static Mutex<Option<CachedCatalog>> {
     REPO_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    match HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(6)
+            .build()
+            .map_err(|e| format!("HTTP client init failed: {e}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(err) => Err(err.clone()),
+    }
 }
 
 fn curated_fallback_repos() -> Vec<&'static str> {
@@ -381,11 +397,7 @@ pub async fn search_models(
     installed_dir: Option<&Path>,
     active_model_id: &str,
 ) -> Result<Vec<RemoteModelPack>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let client = shared_http_client()?;
 
     let trimmed = query.trim();
     let mut repo_ids: Vec<String> = curated_fallback_repos()
@@ -414,8 +426,8 @@ pub async fn search_models(
         let url_all = format!("{HF_BASE}/api/models?author=csukuangfj&search=sherpa-onnx&limit=150");
         let url_whisper =
             format!("{HF_BASE}/api/models?author=csukuangfj&search=sherpa-onnx-whisper&limit=60");
-        let res_all = client.get(&url_all).send().await;
-        let res_whisper = client.get(&url_whisper).send().await;
+        let res_all = client.get(&url_all).timeout(Duration::from_secs(12)).send().await;
+        let res_whisper = client.get(&url_whisper).timeout(Duration::from_secs(12)).send().await;
         let mut fetched = Vec::new();
         for resp in [res_all, res_whisper].into_iter().flatten() {
             if resp.status().is_success() {
@@ -674,15 +686,10 @@ pub async fn download_model_resumable(
         message: format!("Resolving {full_repo} metadata..."),
     });
 
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let client = shared_http_client()?;
 
     // Resolve file list (using ?blobs=true for exact byte sizes & sha256)
-    let file_specs: Vec<DownloadFileSpec> = match fetch_repo_file_specs(&client, &full_repo).await {
+    let file_specs: Vec<DownloadFileSpec> = match fetch_repo_file_specs(client, &full_repo).await {
         Ok(specs) => specs,
         Err(fetch_err) => {
             // If offline right now but we have a saved .download_state.json, report preserved bytes

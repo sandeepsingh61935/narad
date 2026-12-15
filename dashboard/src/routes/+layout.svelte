@@ -13,13 +13,13 @@
   let daemonConnected = $state<boolean | null>(null);
   let activeModelName = $state("parakeet-ctc-110m-int8");
 
-  async function checkDaemonConnection() {
+  async function refreshDaemonModelStatus() {
     if (typeof window === "undefined") return;
     if (!isTauri()) {
       daemonConnected = true; // web preview mock mode
       try {
         const stored = localStorage.getItem("narad.model");
-        if (stored) activeModelName = stored;
+        if (stored && stored !== activeModelName) activeModelName = stored;
       } catch {}
       return;
     }
@@ -27,36 +27,53 @@
       const status = await invoke<{ daemonOnline: boolean; activeModelId: string }>(
         "get_daemon_model_status",
       );
-      daemonConnected = status.daemonOnline;
-      if (status.activeModelId) {
+      if (daemonConnected !== status.daemonOnline) {
+        daemonConnected = status.daemonOnline;
+      }
+      if (status.activeModelId && status.activeModelId !== activeModelName) {
         activeModelName = status.activeModelId;
       }
     } catch {
-      try {
-        await invoke("session_status");
-        daemonConnected = true;
-      } catch {
-        daemonConnected = false;
-      }
+      await heartbeatDaemon();
+    }
+  }
+
+  async function heartbeatDaemon() {
+    if (typeof window === "undefined" || !isTauri()) return;
+    try {
+      await invoke("session_status");
+      if (daemonConnected !== true) daemonConnected = true;
+    } catch {
+      if (daemonConnected !== false) daemonConnected = false;
     }
   }
 
   onMount(() => {
     isTauriApp = isTauri();
-    checkDaemonConnection();
-    const interval = setInterval(checkDaemonConnection, 4000);
+    void refreshDaemonModelStatus();
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void heartbeatDaemon();
+    }, 15000);
 
+    function onVisibilityChange() {
+      if (!document.hidden) {
+        void refreshDaemonModelStatus();
+      }
+    }
     function onOpenSetup() {
       showSetupModal = true;
     }
     function onActiveModelChanged(e: Event) {
       const detail = (e as CustomEvent<string>).detail;
-      if (detail) activeModelName = detail;
+      if (detail && detail !== activeModelName) activeModelName = detail;
     }
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("open-setup-wizard", onOpenSetup);
     window.addEventListener("narad-active-model-changed", onActiveModelChanged);
     return () => {
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("open-setup-wizard", onOpenSetup);
       window.removeEventListener("narad-active-model-changed", onActiveModelChanged);
     };
@@ -289,7 +306,7 @@
           {/each}
           <div class="sidebar-foot" data-model-stamp>{getSidebarFooter(page.url.pathname)}</div>
         </nav>
-        <main class="content flex-1 min-w-0 min-h-0 flex flex-col overflow-auto">
+        <main class="content flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
           {@render children()}
         </main>
       </div>

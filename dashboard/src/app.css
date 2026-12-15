@@ -201,7 +201,7 @@ textarea {
   overflow: hidden;
   height: 100%;
   width: 100%;
-  background-image: radial-gradient(color-mix(in oklch, var(--fg) 13%, transparent) 1px, transparent 1px);
+  background-image: radial-gradient(rgba(240, 238, 235, 0.13) 1px, transparent 1px);
   background-size: 26px 26px;
   background-position: 0 20px;
 }
@@ -424,13 +424,18 @@ textarea {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--bg);
 }
 
 .content-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .pad {
@@ -535,12 +540,11 @@ textarea {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.04);
-  transition: transform var(--dur-out) var(--ease), background var(--dur) var(--ease);
+  transition: background-color 90ms ease-out;
 }
 
 .btn:hover {
-  background: color-mix(in oklch, var(--raised) 70%, var(--fg));
+  background: #464442;
 }
 
 .btn:active {
@@ -555,19 +559,18 @@ textarea {
 
 .btn-primary {
   background: var(--accent);
-  border-color: color-mix(in oklch, var(--accent) 72%, black);
+  border-color: #2763ad;
   color: var(--bg);
-  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.28);
 }
 
 .btn-primary:hover {
-  background: color-mix(in oklch, var(--accent) 88%, white);
+  background: #4b94eb;
 }
 
 .btn-primary .kbd {
   color: var(--bg);
-  background: oklch(100% 0 0 / 0.22);
-  border-color: oklch(21% 0.01 72 / 0.4);
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(37, 36, 35, 0.4);
 }
 
 .btn.is-capturing {
@@ -700,6 +703,12 @@ textarea.input:focus {
   background: transparent;
   text-align: left;
   width: 100%;
+  contain: layout style paint;
+}
+
+.group > .row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
 
 .row:first-child {
@@ -719,7 +728,7 @@ button.row {
 }
 
 .row:hover {
-  background: color-mix(in oklch, var(--raised) 65%, transparent);
+  background: rgba(255, 255, 255, 0.045);
 }
 
 .row.is-selected,
@@ -971,7 +980,12 @@ button.row {
 
 .list-scroll {
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .pane-tools {
@@ -998,7 +1012,9 @@ button.row {
   text-align: left;
   min-height: 72px;
   cursor: pointer;
-  transition: background-color var(--dur) var(--ease);
+  contain: layout style paint;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
 .hist-row.is-selected {
@@ -1006,7 +1022,7 @@ button.row {
 }
 
 .hist-row:hover {
-  background: color-mix(in oklch, var(--raised) 72%, transparent);
+  background: rgba(255, 255, 255, 0.055);
 }
 
 .hist-row.is-selected:hover {
@@ -1026,7 +1042,12 @@ button.row {
 }
 
 .detail-pane {
-  overflow: auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .detail-head {
@@ -1090,7 +1111,7 @@ button.row {
   max-height: 100%;
   min-height: 2px;
   border-radius: 1px;
-  background: color-mix(in oklch, var(--fg) 55%, var(--border));
+  background: #8e8c89;
   transform-origin: center;
 }
 
@@ -1907,16 +1928,16 @@ button.row {
   border-radius: var(--radius);
   background: var(--bg);
   cursor: pointer;
-  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease), transform var(--dur-out) var(--ease);
+  transition: background-color 90ms ease-out, border-color 90ms ease-out;
 }
 .choice label:hover {
-  background: color-mix(in oklch, var(--raised) 65%, transparent);
+  background: rgba(255, 255, 255, 0.045);
 }
 .choice label:active {
   transform: translateY(1px);
 }
 .choice label:has(input:checked) {
-  border-color: color-mix(in oklch, var(--accent) 70%, var(--border));
+  border-color: var(--accent);
   background: var(--raised);
 }
 .choice input {
@@ -2125,7 +2146,7 @@ button.row {
   color: var(--muted);
   cursor: pointer;
 }
-.tl-col:hover { color: var(--fg); background: color-mix(in oklch, var(--raised) 65%, transparent); }
+.tl-col:hover { color: var(--fg); background: rgba(255, 255, 255, 0.045); }
 .tl-col.is-on { color: var(--fg); }
 .tl-plot {
   width: 100%;
@@ -2148,9 +2169,9 @@ button.row {
   width: 100%;
   min-height: 2px;
   border-radius: 2px 2px 0 0;
-  background: color-mix(in oklch, var(--fg) 18%, var(--surface));
+  background: #4e4d4b;
 }
-.tl-col.has-value .tl-bar { background: color-mix(in oklch, var(--fg) 55%, var(--surface)); }
+.tl-col.has-value .tl-bar { background: #969491; }
 .tl-col.is-on .tl-bar { background: var(--fg); }
 .tl-val, .tl-name, .brush-scale, .hour-axis, .pace-ends {
   font: 11px/1.3 var(--font-mono);
@@ -2258,9 +2279,9 @@ button.row {
   max-width: 12px;
   min-height: 2px;
   border-radius: 2px 2px 0 0;
-  background: color-mix(in oklch, var(--fg) 18%, var(--surface));
+  background: #4e4d4b;
 }
-.hour-cell.has-value i { background: color-mix(in oklch, var(--fg) 55%, var(--surface)); }
+.hour-cell.has-value i { background: #969491; }
 .hour-cell.is-on i { background: var(--fg); }
 .reading-grid { display: grid; grid-template-columns: 1fr 1fr; }
 .reading-grid .row { align-items: start; border-left: 1px solid var(--border); }

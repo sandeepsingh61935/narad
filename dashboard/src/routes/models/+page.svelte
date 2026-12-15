@@ -1,3 +1,46 @@
+<script module lang="ts">
+  let cachedStatus: {
+    daemonOnline: boolean;
+    activeModelId: string;
+    activeModelLoaded: boolean;
+    models: { id: string; name: string; architecture: string; sizeBytes: number; isActive: boolean }[];
+    telemetry: {
+      modelId: string;
+      modelLoaded: boolean;
+      architecture: string;
+      lastDecodeMs: number;
+      lastAudioMs: number;
+      rtf: number;
+      rssMb: number;
+      peakRssMb: number;
+      threads: number;
+      measurements: number;
+      measuredAtMs: number;
+    } | null;
+    partialDownloads: {
+      modelId: string;
+      repoId: string;
+      bytesDownloaded: number;
+      totalBytes: number;
+      pct: number;
+      updatedAt: number;
+    }[];
+  } | null = null;
+  let cachedWebCatalog: {
+    id: string;
+    repoId: string;
+    name: string;
+    description: string;
+    architecture: string;
+    sizeMb: number;
+    isDownloaded: boolean;
+    isActive: boolean;
+    hasPartial?: boolean;
+    partialBytes?: number;
+    totalBytes?: number;
+  }[] | null = null;
+</script>
+
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -195,12 +238,14 @@
 
   const ARCH_FILTERS = ["All", "Whisper", "Parakeet CTC", "Zipformer Transducer", "Moonshine", "SenseVoice"];
 
-  let daemonOnline = $state(false);
-  let active = $state("parakeet-ctc-110m-int8");
-  let activeLoaded = $state(false);
-  let installedModels = $state<ModelInfo[]>([]);
-  let telemetry = $state<ModelTelemetry | null>(null);
-  let partials = $state<PartialDownloadInfo[]>([]);
+  const INITIAL_WEB_LIMIT = 12;
+
+  let daemonOnline = $state(cachedStatus?.daemonOnline ?? false);
+  let active = $state(cachedStatus?.activeModelId ?? "parakeet-ctc-110m-int8");
+  let activeLoaded = $state(cachedStatus?.activeModelLoaded ?? false);
+  let installedModels = $state<ModelInfo[]>(cachedStatus?.models ?? []);
+  let telemetry = $state<ModelTelemetry | null>(cachedStatus?.telemetry ?? null);
+  let partials = $state<PartialDownloadInfo[]>(cachedStatus?.partialDownloads ?? []);
   let switchingId = $state<string | null>(null);
   let measuring = $state(false);
   let focusIndex = $state(0);
@@ -212,8 +257,9 @@
   // Autocomplete & Hugging Face Hub search
   let searchQuery = $state("");
   let archFilter = $state("All");
-  let webModels = $state<RemoteModel[]>(CURATED_WEB_MODELS);
-  let allKnownWeb = $state<RemoteModel[]>(CURATED_WEB_MODELS);
+  let showAllWeb = $state(false);
+  let webModels = $state<RemoteModel[]>(cachedWebCatalog ?? CURATED_WEB_MODELS);
+  let allKnownWeb = $state<RemoteModel[]>(cachedWebCatalog ?? CURATED_WEB_MODELS);
   let searching = $state(false);
   let autocompleteOpen = $state(false);
   let autocompleteIdx = $state(-1);
@@ -248,6 +294,13 @@
       }
       return true;
     });
+  });
+
+  let displayedWebModels = $derived.by(() => {
+    if (showAllWeb || searchQuery.trim().length > 0 || archFilter !== "All") {
+      return filteredWebModels;
+    }
+    return filteredWebModels.slice(0, INITIAL_WEB_LIMIT);
   });
 
   let autocompleteSuggestions = $derived.by(() => {
@@ -341,6 +394,8 @@
     if (isTauri()) {
       try {
         const status = await invoke<DaemonModelStatus>("get_daemon_model_status");
+        cachedStatus = status;
+        const prevActive = active;
         daemonOnline = status.daemonOnline;
         active = status.activeModelId;
         activeLoaded = status.activeModelLoaded;
@@ -348,7 +403,9 @@
         telemetry = status.telemetry;
         partials = status.partialDownloads ?? [];
 
-        window.dispatchEvent(new CustomEvent("narad-active-model-changed", { detail: active }));
+        if (active && active !== prevActive) {
+          window.dispatchEvent(new CustomEvent("narad-active-model-changed", { detail: active }));
+        }
 
         const idx = installedModels.findIndex((m) => m.id === active || m.isActive);
         if (idx >= 0) focusIndex = idx;
@@ -376,9 +433,13 @@
 
   async function loadInitialCatalog() {
     if (!isTauri()) return;
+    if (cachedWebCatalog && cachedWebCatalog.length > CURATED_WEB_MODELS.length) {
+      return;
+    }
     try {
       const res = await invoke<RemoteModel[]>("search_web_models", { query: "" });
       if (res && res.length > 0) {
+        cachedWebCatalog = res;
         webModels = res;
         allKnownWeb = res;
       }
@@ -652,17 +713,18 @@
       });
     }
 
-    const poll = setInterval(() => {
-      if (!activeDownload) {
+    function onVisibilityChange() {
+      if (!document.hidden && !activeDownload) {
         void loadState();
       }
-    }, 6000);
+    }
 
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("keydown", handleKeydown);
     return () => {
       if (jobTimer) clearInterval(jobTimer);
       if (searchDebounce) clearTimeout(searchDebounce);
-      clearInterval(poll);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlisten?.();
       window.removeEventListener("keydown", handleKeydown);
     };
@@ -1069,7 +1131,7 @@
 
   {#if filteredWebModels.length > 0}
     <div class="group" role="list">
-      {#each filteredWebModels as wm (wm.repoId)}
+      {#each displayedWebModels as wm (wm.repoId)}
         {@const dlHere = activeDownload?.modelId === wm.id}
         {@const part = findPartialFor(wm.id)}
         {@const local = isModelInstalled(wm.id, wm.repoId)}
@@ -1130,6 +1192,20 @@
           </div>
         </div>
       {/each}
+      {#if displayedWebModels.length < filteredWebModels.length}
+        <div class="row">
+          <div class="row-main">
+            <div class="row-sub">
+              Showing {displayedWebModels.length} of {filteredWebModels.length} models
+            </div>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-quiet" onclick={() => { showAllWeb = true; }}>
+              Show all {filteredWebModels.length}
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="group">
@@ -1306,7 +1382,7 @@
   }
 
   .search-bar:focus-within {
-    border-color: color-mix(in oklch, var(--accent) 55%, var(--border));
+    border-color: var(--accent);
   }
 
   .search-input {
@@ -1328,7 +1404,7 @@
     background: var(--raised);
     border: 1px solid var(--border);
     border-radius: 10px;
-    box-shadow: 0 12px 28px oklch(0% 0 0 / 0.45);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
     overflow: hidden;
   }
 
@@ -1354,7 +1430,7 @@
 
   .autocomplete-item:hover,
   .autocomplete-item.is-highlighted {
-    background: color-mix(in oklch, var(--accent) 16%, var(--raised));
+    background: rgba(53, 132, 228, 0.16);
   }
 
   .autocomplete-meta {
@@ -1379,7 +1455,7 @@
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color 90ms ease-out, color 90ms ease-out, border-color 90ms ease-out;
   }
 
   .chip:hover {
@@ -1388,8 +1464,8 @@
   }
 
   .chip.is-selected {
-    background: color-mix(in oklch, var(--accent) 20%, var(--surface));
-    border-color: color-mix(in oklch, var(--accent) 55%, var(--border));
+    background: rgba(53, 132, 228, 0.2);
+    border-color: rgba(53, 132, 228, 0.55);
     color: var(--fg);
   }
 </style>

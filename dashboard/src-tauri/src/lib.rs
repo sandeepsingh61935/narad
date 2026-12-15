@@ -3,20 +3,42 @@
 mod config;
 mod hf_client;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use config::DashboardConfig;
 use hf_client::{DownloadRegistry, PartialDownloadInfo, RemoteModelPack};
 use narad_dbus::{DaemonProxy, HistoryEntry, HistoryStats, ModelInfo, ModelTelemetry};
 use tauri::Emitter;
 use zbus::Connection;
 
-async fn daemon_proxy() -> Result<DaemonProxy<'static>, String> {
-    let connection = Connection::session()
+static SESSION_BUS: OnceLock<tauri::async_runtime::Mutex<Option<Connection>>> = OnceLock::new();
+
+async fn session_connection() -> Result<Connection, String> {
+    let slot = SESSION_BUS.get_or_init(|| tauri::async_runtime::Mutex::new(None));
+    let mut guard = slot.lock().await;
+    if let Some(conn) = guard.as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = Connection::session()
         .await
         .map_err(|e| format!("session D-Bus: {e}"))?;
-    DaemonProxy::new(&connection)
-        .await
-        .map_err(|e| format!("dev.narad.Daemon: {e}"))
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+async fn daemon_proxy() -> Result<DaemonProxy<'static>, String> {
+    let connection = session_connection().await?;
+    match DaemonProxy::new(&connection).await {
+        Ok(proxy) => Ok(proxy),
+        Err(_) => {
+            if let Some(slot) = SESSION_BUS.get() {
+                *slot.lock().await = None;
+            }
+            let fresh = session_connection().await?;
+            DaemonProxy::new(&fresh)
+                .await
+                .map_err(|e| format!("dev.narad.Daemon: {e}"))
+        }
+    }
 }
 
 /// List history rows from the session-bus daemon (`History` D-Bus method).
@@ -557,8 +579,11 @@ async fn remove_model(id: String) -> Result<(), String> {
 pub fn run() {
     #[cfg(target_os = "linux")]
     {
-        // Avoid WebKitGTK Wayland compositor stutter/freeze on Intel/Nvidia hybrid and Mesa drivers
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // Only disable DMA-BUF on proprietary NVIDIA drivers where GBM/explicit sync can stall;
+        // Mesa drivers (Intel i915, AMD amdgpu, nouveau) require DMA-BUF for 60+ FPS GPU compositing.
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && std::path::Path::new("/proc/driver/nvidia/version").exists()
+        {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use narad_core::store::{HistoryStore, InsertStatus, NewHistoryEntry};
-use narad_dbus::{ModelInfo, SessionState, OBJECT_PATH};
+use narad_dbus::{ModelInfo, ModelTelemetry, SessionState, OBJECT_PATH};
 use tracing::{debug, info, trace, warn};
 use zbus::Connection;
 
@@ -127,6 +127,50 @@ struct PipelineInner {
     audio_dir: PathBuf,
     /// Abort handle for the active 5s dwell expiry task (FR-VOC-3).
     dwell_timer_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Live speed and memory telemetry for the active speech model.
+    telemetry: Mutex<ModelTelemetry>,
+}
+
+fn read_linux_memory_mb() -> (f64, f64) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0.0, 0.0);
+    };
+    let mut rss_kb = 0.0;
+    let mut hwm_kb = 0.0;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                rss_kb = val;
+            }
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                hwm_kb = val;
+            }
+        }
+    }
+    let rss_mb = rss_kb / 1024.0;
+    let peak_mb = (hwm_kb / 1024.0).max(rss_mb);
+    (rss_mb, peak_mb)
+}
+
+fn model_arch_label(model_id: &str) -> String {
+    if let Ok(dir) = crate::asr::resolve_model_dir(model_id) {
+        if let Ok(pack) = crate::hardware::inspect_model_directory(&dir) {
+            return pack.architecture().display_name().to_string();
+        }
+    }
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("whisper") {
+        "Whisper".into()
+    } else if lower.contains("moonshine") {
+        "Moonshine".into()
+    } else if lower.contains("sense") {
+        "SenseVoice".into()
+    } else if lower.contains("zipformer") || lower.contains("tdt") {
+        "Streaming Transducer / Zipformer".into()
+    } else {
+        "Speech Recognition".into()
+    }
 }
 
 /// How often uptime retention runs after the startup pass (FR-HIS-7).
@@ -186,6 +230,29 @@ impl PipelineHandle {
                 (None, _) => (None, None),
             }
         };
+        let effective_active_model = asr
+            .as_ref()
+            .map(|a| a.model_id.clone())
+            .unwrap_or_else(|| config.models.asr_english.clone());
+        let model_loaded = asr.is_some()
+            || (two_tier.is_some()
+                && (effective_active_model == crate::asr::DEFAULT_TIER2_ASR_ID
+                    || effective_active_model == crate::asr::DEFAULT_ONLINE_ASR_ID))
+            || (online_asr.is_some() && effective_active_model == crate::asr::DEFAULT_ONLINE_ASR_ID);
+        let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
+        let initial_telemetry = ModelTelemetry {
+            model_id: effective_active_model.clone(),
+            model_loaded,
+            architecture: model_arch_label(&effective_active_model),
+            last_decode_ms: 0.0,
+            last_audio_ms: 0.0,
+            rtf: 0.0,
+            rss_mb,
+            peak_rss_mb,
+            threads: crate::asr::inference_threads() as u32,
+            measurements: 0,
+            measured_at_ms: 0,
+        };
         Self {
             inner: Arc::new(PipelineInner {
                 config: config.clone(),
@@ -196,7 +263,7 @@ impl PipelineHandle {
                     utterance_mode: config.general.active_mode.clone(),
                     paused: false,
                     hud_visible: true,
-                    active_model: config.models.asr_english.clone(),
+                    active_model: effective_active_model,
                     capture: None,
                     listen_started: None,
                     listen_generation: 0,
@@ -229,6 +296,7 @@ impl PipelineHandle {
                 stream_reset_requested: AtomicBool::new(false),
                 audio_dir,
                 dwell_timer_abort: Mutex::new(None),
+                telemetry: Mutex::new(initial_telemetry),
             }),
         }
     }
@@ -356,11 +424,72 @@ impl PipelineHandle {
         Ok(st.active_model.clone())
     }
 
+    /// Snapshot live speed and memory telemetry for the active speech model.
+    pub fn get_model_telemetry(&self) -> Result<ModelTelemetry, String> {
+        let active_id = self.active_engine()?;
+        let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
+        let mut tel = self
+            .inner
+            .telemetry
+            .lock()
+            .map_err(|e| format!("telemetry lock: {e}"))?;
+        if tel.model_id != active_id {
+            tel.model_id = active_id.clone();
+            tel.architecture = model_arch_label(&active_id);
+            tel.last_decode_ms = 0.0;
+            tel.last_audio_ms = 0.0;
+            tel.rtf = 0.0;
+            tel.measurements = 0;
+            tel.measured_at_ms = 0;
+        }
+        if rss_mb > 0.0 {
+            tel.rss_mb = rss_mb;
+            tel.peak_rss_mb = tel.peak_rss_mb.max(peak_rss_mb);
+        }
+        Ok(tel.clone())
+    }
+
+    fn record_telemetry_sample(&self, model_id: &str, decode_ms: f64, audio_ms: f64, arch: &str) {
+        let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let safe_audio = audio_ms.max(1.0);
+        let rtf = decode_ms / safe_audio;
+        if let Ok(mut tel) = self.inner.telemetry.lock() {
+            let same_model = tel.model_id == model_id;
+            tel.model_id = model_id.to_string();
+            tel.model_loaded = true;
+            if !arch.is_empty() {
+                tel.architecture = arch.to_string();
+            } else {
+                tel.architecture = model_arch_label(model_id);
+            }
+            tel.last_decode_ms = decode_ms;
+            tel.last_audio_ms = audio_ms;
+            tel.rtf = rtf;
+            if rss_mb > 0.0 {
+                tel.rss_mb = rss_mb;
+                tel.peak_rss_mb = if same_model {
+                    tel.peak_rss_mb.max(peak_rss_mb)
+                } else {
+                    peak_rss_mb
+                };
+            }
+            tel.threads = crate::asr::inference_threads() as u32;
+            tel.measurements = if same_model { tel.measurements.saturating_add(1) } else { 1 };
+            tel.measured_at_ms = now_ms;
+        }
+    }
+
     /// Hot-swap active speech model at runtime (FR-MDL-10).
     pub fn set_active_model(&self, model_type: &str, model_id: &str) -> Result<(), String> {
         let model_type_clean = model_type.trim().to_ascii_lowercase();
         if !matches!(model_type_clean.as_str(), "asr" | "speech" | "") {
-            return Err(format!("unsupported model type: '{model_type}'; only 'asr' is supported in this phase"));
+            return Err(format!(
+                "unsupported model type: '{model_type}'; only 'asr' is supported in this phase"
+            ));
         }
         let model_id_clean = model_id.trim();
         if model_id_clean.is_empty() {
@@ -371,16 +500,31 @@ impl PipelineHandle {
             return Err("cannot change active model while recording or transcribing".into());
         }
 
-        // Verify model pack completeness on disk
-        let _ = crate::asr::resolve_model_dir(model_id_clean)
+        // Verify model pack completeness and weight integrity on disk
+        let model_dir = crate::asr::resolve_model_dir(model_id_clean)
             .map_err(|e| format!("model '{model_id_clean}' not found on disk: {e}"))?;
+        if !crate::asr::pack_weights_valid(&model_dir) {
+            return Err(format!(
+                "model '{model_id_clean}' has incomplete or corrupted weight files at {}",
+                model_dir.display()
+            ));
+        }
 
-        // Load new engine weights
-        let new_engine = crate::asr::AsrEngine::load(model_id_clean)
-            .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?;
+        let is_streaming = model_id_clean.contains("streaming")
+            || model_dir.to_string_lossy().contains("streaming");
 
-        // In-memory atomic swap
-        {
+        if is_streaming {
+            let new_online = crate::asr::OnlineAsrEngine::load(model_id_clean)
+                .map_err(|e| format!("failed to load streaming model '{model_id_clean}': {e}"))?;
+            let mut online_guard = self
+                .inner
+                .online_asr
+                .lock()
+                .map_err(|e| format!("online_asr lock: {e}"))?;
+            *online_guard = Some(new_online);
+        } else {
+            let new_engine = crate::asr::AsrEngine::load(model_id_clean)
+                .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?;
             let mut asr_guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
             *asr_guard = Some(new_engine);
         }
@@ -391,6 +535,25 @@ impl PipelineHandle {
             st.active_model = model_id_clean.to_string();
         }
 
+        // Refresh telemetry baseline with new RSS and model metadata
+        let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
+        if let Ok(mut tel) = self.inner.telemetry.lock() {
+            let changed = tel.model_id != model_id_clean;
+            tel.model_id = model_id_clean.to_string();
+            tel.model_loaded = true;
+            tel.architecture = model_arch_label(model_id_clean);
+            tel.rss_mb = rss_mb;
+            tel.peak_rss_mb = peak_rss_mb;
+            tel.threads = crate::asr::inference_threads() as u32;
+            if changed {
+                tel.last_decode_ms = 0.0;
+                tel.last_audio_ms = 0.0;
+                tel.rtf = 0.0;
+                tel.measurements = 0;
+                tel.measured_at_ms = 0;
+            }
+        }
+
         // Persist to ~/.config/narad/config.toml if config path exists
         if let Some(config_path) = crate::config::resolve_config_path() {
             if let Ok(mut cfg) = crate::config::load(&config_path) {
@@ -399,11 +562,11 @@ impl PipelineHandle {
             }
         }
 
-        info!(model_id = %model_id_clean, "successfully hot-swapped active speech model");
+        info!(model_id = %model_id_clean, is_streaming, "successfully hot-swapped active speech model");
         Ok(())
     }
 
-    /// List locally installed model packs (FR-MDL-1).
+    /// List locally installed model packs with valid non-stub weights (FR-MDL-1).
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
         let active_id = {
             let st = self.inner.state.lock().map_err(|e| format!("state lock: {e}"))?;
@@ -423,7 +586,8 @@ impl PipelineHandle {
             scanned_dirs.push(spike_dir);
         }
 
-        let mut models_map: std::collections::HashMap<String, ModelInfo> = std::collections::HashMap::new();
+        let mut models_map: std::collections::HashMap<String, ModelInfo> =
+            std::collections::HashMap::new();
 
         for parent in scanned_dirs {
             if let Ok(entries) = std::fs::read_dir(parent) {
@@ -432,6 +596,9 @@ impl PipelineHandle {
                     if path.is_dir() {
                         let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                         if dir_name.starts_with('.') {
+                            continue;
+                        }
+                        if !crate::asr::pack_weights_valid(&path) {
                             continue;
                         }
                         if let Ok(pack) = crate::hardware::inspect_model_directory(&path) {
@@ -464,7 +631,7 @@ impl PipelineHandle {
                 ModelInfo {
                     id: active_id.clone(),
                     name: active_id.clone(),
-                    architecture: "Speech Recognition".into(),
+                    architecture: model_arch_label(&active_id),
                     size_bytes: 0,
                     is_active: true,
                 },
@@ -476,20 +643,69 @@ impl PipelineHandle {
         Ok(list)
     }
 
-    /// Synthetic benchmark calculation for installed model (FR-MDL-4).
+    /// Measure real decode latency (ms) and RTF on a 1.5s 16 kHz clip for an installed model (FR-MDL-4).
     pub fn benchmark(&self, model_id: &str) -> Result<(f64, f64), String> {
-        let model_id_clean = model_id.trim();
-        let dir = crate::asr::resolve_model_dir(model_id_clean)
-            .map_err(|e| format!("model '{model_id_clean}' not found: {e}"))?;
-
-        let arch = crate::asr::detect_architecture(&dir);
-        let (warm_ms, rtf) = match arch {
-            crate::asr::AsrArchitecture::Ctc => (165.0, 0.033),
-            crate::asr::AsrArchitecture::Transducer => (280.0, 0.056),
-            crate::asr::AsrArchitecture::Moonshine => (480.0, 0.096),
-            crate::asr::AsrArchitecture::Whisper => (850.0, 0.170),
+        let model_id_clean = if model_id.trim().is_empty() {
+            self.active_engine()?
+        } else {
+            model_id.trim().to_string()
         };
-        Ok((warm_ms, rtf))
+        let dir = crate::asr::resolve_model_dir(&model_id_clean)
+            .map_err(|e| format!("model '{model_id_clean}' not found: {e}"))?;
+        if !crate::asr::pack_weights_valid(&dir) {
+            return Err(format!("model '{model_id_clean}' has invalid or incomplete weights"));
+        }
+
+        let audio_secs = 1.5_f64;
+        let audio_ms = audio_secs * 1000.0;
+        // 1.5 seconds of quiet ambient 16 kHz audio for real CPU inference timing
+        let sample_buf = vec![0.0_f32; (audio_secs * 16_000.0) as usize];
+        let is_streaming =
+            model_id_clean.contains("streaming") || dir.to_string_lossy().contains("streaming");
+
+        let decode_ms = if is_streaming {
+            let engine = crate::asr::OnlineAsrEngine::load(&model_id_clean)
+                .map_err(|e| format!("benchmark load failed: {e}"))?;
+            let t0 = Instant::now();
+            let _ = engine
+                .transcribe(&sample_buf, 16_000)
+                .map_err(|e| format!("benchmark decode failed: {e}"))?;
+            t0.elapsed().as_secs_f64() * 1000.0
+        } else {
+            // Reuse resident engine when benchmarking the active model
+            let resident_matches = self
+                .inner
+                .asr
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.model_id == model_id_clean))
+                .unwrap_or(false);
+            if resident_matches {
+                let guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
+                let engine = guard.as_ref().ok_or_else(|| "engine missing".to_string())?;
+                let t0 = Instant::now();
+                let _ = engine
+                    .transcribe(&sample_buf, 16_000)
+                    .map_err(|e| format!("benchmark decode failed: {e}"))?;
+                t0.elapsed().as_secs_f64() * 1000.0
+            } else {
+                let engine = crate::asr::AsrEngine::load(&model_id_clean)
+                    .map_err(|e| format!("benchmark load failed: {e}"))?;
+                let t0 = Instant::now();
+                let _ = engine
+                    .transcribe(&sample_buf, 16_000)
+                    .map_err(|e| format!("benchmark decode failed: {e}"))?;
+                t0.elapsed().as_secs_f64() * 1000.0
+            }
+        };
+
+        let rtf = decode_ms / audio_ms;
+        let active_now = self.active_engine().unwrap_or_default();
+        if active_now == model_id_clean {
+            let arch = model_arch_label(&model_id_clean);
+            self.record_telemetry_sample(&model_id_clean, decode_ms, audio_ms, &arch);
+        }
+        Ok((decode_ms, rtf))
     }
 
     /// Session mode for the next utterance. An in-progress `utterance_mode` stays
@@ -706,17 +922,32 @@ impl PipelineHandle {
     }
 
     fn has_tier2_path(&self) -> bool {
-        self.inner
+        if self
+            .inner
             .tier2_override
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false)
-            || self
-                .inner
-                .two_tier
-                .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false)
+        {
+            return true;
+        }
+        let has_two_tier = self
+            .inner
+            .two_tier
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if !has_two_tier {
+            return false;
+        }
+        let active_id = self
+            .inner
+            .state
+            .lock()
+            .map(|st| st.active_model.clone())
+            .unwrap_or_default();
+        active_id == crate::asr::DEFAULT_TIER2_ASR_ID
+            || active_id == crate::asr::DEFAULT_ONLINE_ASR_ID
     }
 
     /// Install injectable Tier-2 decoder (tests/CI without loading 0.6B).
@@ -822,9 +1053,14 @@ impl PipelineHandle {
         let Some(job) = job else {
             anyhow::bail!("no Tier-2 clause decoder available");
         };
+        let audio_ms = (samples.len() as f64 / audio::TARGET_SAMPLE_RATE as f64) * 1000.0;
+        let t0 = Instant::now();
         let text = tokio::task::spawn_blocking(move || job.run(&samples))
             .await
             .map_err(|e| anyhow::anyhow!("tier2 join: {e}"))??;
+        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let active_id = self.active_engine().unwrap_or_else(|_| crate::asr::DEFAULT_TIER2_ASR_ID.to_string());
+        self.record_telemetry_sample(&active_id, decode_ms, audio_ms, "");
         // Post-hoc user n-gram pass (single-hypothesis limit; see rescore_hypothesis_best_effort).
         let rescored = self
             .with_store(|store| {
@@ -1650,9 +1886,21 @@ impl PipelineHandle {
         }
 
         let use_tier2_stop = self.has_tier2_path();
-        // Without Tier-2, finalize trailing Tier-1 pre-edit as before.
-        // With Tier-2, decode only the uncommitted PCM tail instead (FR-ASR-7).
-        if self.is_listening() && !use_tier2_stop {
+        let active_id_snapshot = self.active_engine().unwrap_or_default();
+        let has_capture = self
+            .inner
+            .state
+            .lock()
+            .map(|st| st.capture.is_some())
+            .unwrap_or(false);
+        let prefer_offline_active = !use_tier2_stop
+            && has_capture
+            && !active_id_snapshot.contains("streaming")
+            && (self.inner.asr.lock().map(|g| g.is_some()).unwrap_or(false)
+                || crate::asr::resolve_model_dir(&active_id_snapshot).is_ok());
+        // Without Tier-2 (and when streaming is the active engine), finalize trailing Tier-1 pre-edit.
+        // With an offline active_model or Tier-2, decode PCM with that engine instead.
+        if self.is_listening() && !use_tier2_stop && !prefer_offline_active {
             let trailing_preedit = self
                 .inner
                 .ibus_engine
@@ -1667,6 +1915,10 @@ impl PipelineHandle {
                 });
             if let Some(trailing) = trailing_preedit {
                 self.commit_clause(&trailing).await;
+            }
+        } else if self.is_listening() && prefer_offline_active {
+            if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+                ibus.hide_preedit();
             }
         }
 
@@ -1851,61 +2103,81 @@ impl PipelineHandle {
         let asr_slot = Arc::clone(&self.inner);
         let target_model_id = model_id.clone();
         let decode_samples = samples_16k.clone();
+        let audio_ms = (decode_samples.len() as f64 / audio::TARGET_SAMPLE_RATE as f64) * 1000.0;
         let transcribed = tokio::task::spawn_blocking(move || {
             let mut asr_guard = asr_slot.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
-            let needs_reload = match asr_guard.as_ref() {
-                Some(engine) => engine.model_id != target_model_id,
-                None => true,
-            };
-            if needs_reload {
-                match AsrEngine::load(&target_model_id) {
-                    Ok(engine) => {
-                        info!(model_id = %target_model_id, "dynamically loaded configured ASR model");
-                        *asr_guard = Some(engine);
-                    }
-                    Err(e) => {
-                        warn!(error = %e, model_id = %target_model_id, "failed to load configured ASR model; clearing resident model");
-                        *asr_guard = None;
+            let is_streaming_target = target_model_id.contains("streaming");
+            if !is_streaming_target {
+                let needs_reload = match asr_guard.as_ref() {
+                    Some(engine) => engine.model_id != target_model_id,
+                    None => true,
+                };
+                if needs_reload {
+                    match AsrEngine::load(&target_model_id) {
+                        Ok(engine) => {
+                            info!(model_id = %target_model_id, "dynamically loaded configured ASR model");
+                            *asr_guard = Some(engine);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, model_id = %target_model_id, "failed to load configured ASR model; clearing resident model");
+                            *asr_guard = None;
+                        }
                     }
                 }
             }
             if let Ok(mut last) = asr_slot.last_activity.lock() {
                 *last = Instant::now();
             }
-            match asr_guard.as_ref() {
-                Some(engine) => engine
-                    .transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE)
-                    .map_err(|e| e.to_string())
-                    .map(|t| Some((t, target_model_id))),
-                None => {
-                    if let Ok(guard) = asr_slot.two_tier.lock() {
-                        if let Some(ref tt) = *guard {
-                            match tt.transcribe_clause(&decode_samples) {
-                                Ok(text) => {
-                                    return Ok(Some((text, tt.tier2.model_id.clone())));
-                                }
-                                Err(e) => warn!(error = %e, "fallback two-tier clause transcribe failed"),
-                            }
-                        }
-                    }
-                    // Fall back to online_asr if offline asr / Tier-2 is not available
-                    if let Ok(guard) = asr_slot.online_asr.lock() {
-                        if let Some(ref online) = *guard {
-                            match online.transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE) {
-                                Ok(text) => return Ok(Some((text, online.model_id.clone()))),
-                                Err(e) => warn!(error = %e, "fallback online asr transcribe failed"),
-                            }
-                        }
-                    }
-                    Ok(None)
+            if !is_streaming_target {
+                if let Some(engine) = asr_guard.as_ref() {
+                    let t0 = Instant::now();
+                    return engine
+                        .transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE)
+                        .map_err(|e| e.to_string())
+                        .map(|t| Some((t, target_model_id, t0.elapsed().as_secs_f64() * 1000.0)));
                 }
             }
+            if let Ok(guard) = asr_slot.two_tier.lock() {
+                if let Some(ref tt) = *guard {
+                    let t0 = Instant::now();
+                    match tt.transcribe_clause(&decode_samples) {
+                        Ok(text) => {
+                            return Ok(Some((
+                                text,
+                                tt.tier2.model_id.clone(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            )));
+                        }
+                        Err(e) => warn!(error = %e, "fallback two-tier clause transcribe failed"),
+                    }
+                }
+            }
+            // Fall back to online_asr if offline asr / Tier-2 is not available
+            if let Ok(guard) = asr_slot.online_asr.lock() {
+                if let Some(ref online) = *guard {
+                    let t0 = Instant::now();
+                    match online.transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE) {
+                        Ok(text) => {
+                            return Ok(Some((
+                                text,
+                                online.model_id.clone(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            )));
+                        }
+                        Err(e) => warn!(error = %e, "fallback online asr transcribe failed"),
+                    }
+                }
+            }
+            Ok(None)
         })
         .await
         .map_err(|e| format!("asr join: {e}"))?;
 
         let (text, effective_model_id) = match transcribed {
-            Ok(Some((t, m))) => (t, m),
+            Ok(Some((t, m, decode_ms))) => {
+                self.record_telemetry_sample(&m, decode_ms, audio_ms, "");
+                (t, m)
+            }
             Ok(None) => {
                 warn!("ASR engine not loaded");
                 self.inner.processing.store(false, Ordering::SeqCst);

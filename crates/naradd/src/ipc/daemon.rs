@@ -365,8 +365,17 @@ impl DaemonIpc {
         model_id: &str,
         #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<(f64, f64)> {
+        let pipeline = self.pipeline.clone();
+        let model_id = model_id.to_string();
+        tokio::task::spawn_blocking(move || pipeline.benchmark(&model_id))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn get_model_telemetry(&self) -> zbus::fdo::Result<narad_dbus::ModelTelemetry> {
         self.pipeline
-            .benchmark(model_id)
+            .get_model_telemetry()
             .map_err(zbus::fdo::Error::Failed)
     }
 
@@ -576,5 +585,8 @@ mod tests {
         let ipc = DaemonIpc::new(pipe);
         let active = ipc.active_engine().await.expect("active_engine");
         assert_eq!(active, "parakeet-ctc-110m-int8");
+        let tel = ipc.get_model_telemetry().await.expect("get_model_telemetry");
+        assert_eq!(tel.model_id, "parakeet-ctc-110m-int8");
+        assert!(tel.threads >= 1);
     }
 }

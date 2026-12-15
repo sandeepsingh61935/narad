@@ -520,9 +520,13 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DetectedModelPack, Hardware
         .iter()
         .any(|f| f.contains("joiner") && f.ends_with(".onnx"));
     let has_whisper_keyword = lowered.iter().any(|f| f.contains("whisper")) || dir_name_lower.contains("whisper");
+    let has_sense_keyword = lowered.iter().any(|f| f.contains("sense"))
+        || dir_name_lower.contains("sense-voice")
+        || dir_name_lower.contains("sensevoice")
+        || dir_name_lower.contains("sense_voice");
 
-    let arch = if has_bpe_model && has_model_onnx {
-        // Pattern 5: model.onnx + bpe.model -> SenseVoice
+    let arch = if (has_bpe_model || (has_sense_keyword && has_tokens)) && has_model_onnx {
+        // Pattern 5: model.onnx + bpe.model (or sense-voice tokens.txt) -> SenseVoice
         ModelArchitecture::SenseVoice
     } else if has_preprocess && has_encode {
         // Pattern 3: preprocess*.onnx + encode*.onnx -> Moonshine

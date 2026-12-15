@@ -8,9 +8,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use sherpa_onnx::{
     OfflineMoonshineModelConfig, OfflineNemoEncDecCtcModelConfig, OfflineRecognizer,
-    OfflineRecognizerConfig, OfflineTransducerModelConfig, OfflineWhisperModelConfig,
-    OnlineRecognizer, OnlineRecognizerConfig, OnlineStream, OnlineTransducerModelConfig,
-    OnlineZipformer2CtcModelConfig,
+    OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, OfflineTransducerModelConfig,
+    OfflineWhisperModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
+    OnlineTransducerModelConfig, OnlineZipformer2CtcModelConfig,
 };
 use tracing::{debug, info, warn};
 
@@ -53,12 +53,13 @@ pub fn slice_clause_samples(buffer: &[f32], start: usize, end: usize) -> &[f32] 
     &buffer[start..end]
 }
 
-/// Supported Phase 3 ASR model architectures (FR-ASR-3).
+/// Supported Phase 3+ ASR model architectures (FR-ASR-3, FR-MDL-8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsrArchitecture {
     Transducer,
     Moonshine,
     Whisper,
+    SenseVoice,
     Ctc,
 }
 
@@ -76,6 +77,8 @@ pub fn detect_architecture(dir: &Path) -> AsrArchitecture {
         AsrArchitecture::Moonshine
     } else if has_whisper_files(dir) {
         AsrArchitecture::Whisper
+    } else if has_sense_voice_files(dir) {
+        AsrArchitecture::SenseVoice
     } else {
         AsrArchitecture::Ctc
     }
@@ -86,7 +89,7 @@ fn has_joiner_files(dir: &Path) -> bool {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.contains("joiner") && s.ends_with(".onnx") {
+            if !s.ends_with(".part") && s.contains("joiner") && s.ends_with(".onnx") {
                 return true;
             }
         }
@@ -101,11 +104,51 @@ fn has_whisper_files(dir: &Path) -> bool {
     {
         return true;
     }
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut has_enc = false;
+    let mut has_dec = false;
+    let mut has_prefixed_dec = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.contains("small.en-decoder") || s.contains("whisper") {
+            if s.ends_with(".part") {
+                continue;
+            }
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("small.en-decoder") || lower.contains("whisper") {
+                return true;
+            }
+            if lower.contains("encoder") && lower.ends_with(".onnx") {
+                has_enc = true;
+            }
+            if lower.contains("decoder") && lower.ends_with(".onnx") {
+                has_dec = true;
+                if lower.contains("-decoder") {
+                    has_prefixed_dec = true;
+                }
+            }
+        }
+    }
+    // Whisper packs either carry "-decoder" (e.g. tiny-decoder.int8.onnx) or sit in a whisper* folder.
+    has_enc && has_dec && (has_prefixed_dec || dir_name.contains("whisper"))
+}
+
+fn has_sense_voice_files(dir: &Path) -> bool {
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if dir_name.contains("sense-voice") || dir_name.contains("sensevoice") || dir_name.contains("sense_voice") {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower.contains("sensevoice") || lower.contains("sense-voice") || lower.contains("sense_voice") {
                 return true;
             }
         }
@@ -173,6 +216,10 @@ impl AsrEngine {
                     &["tokens.txt"],
                     |s| s.ends_with("tokens.txt"),
                 )?;
+                validate_model_file(&encoder)?;
+                validate_model_file(&decoder)?;
+                validate_model_file(&joiner)?;
+                validate_model_file(&tokens)?;
                 config.model_config.tokens = Some(tokens.display().to_string());
                 config.model_config.transducer = OfflineTransducerModelConfig {
                     encoder: Some(encoder.display().to_string()),
@@ -224,6 +271,11 @@ impl AsrEngine {
                     ],
                 )?;
                 let tokens = find_file(&model_dir, &["tokens.txt"])?;
+                validate_model_file(&preprocessor)?;
+                validate_model_file(&encoder)?;
+                validate_model_file(&uncached_decoder)?;
+                validate_model_file(&cached_decoder)?;
+                validate_model_file(&tokens)?;
                 config.model_config.tokens = Some(tokens.display().to_string());
                 config.model_config.moonshine = OfflineMoonshineModelConfig {
                     preprocessor: Some(preprocessor.display().to_string()),
@@ -259,6 +311,9 @@ impl AsrEngine {
                     &["small.en-tokens.txt", "tokens.txt"],
                     |s| s.ends_with("tokens.txt"),
                 )?;
+                validate_model_file(&encoder)?;
+                validate_model_file(&decoder)?;
+                validate_model_file(&tokens)?;
                 config.model_config.tokens = Some(tokens.display().to_string());
                 config.model_config.whisper = OfflineWhisperModelConfig {
                     encoder: Some(encoder.display().to_string()),
@@ -270,9 +325,39 @@ impl AsrEngine {
                     enable_segment_timestamps: false,
                 };
             }
+            AsrArchitecture::SenseVoice => {
+                let onnx = find_file_with_filter(
+                    &model_dir,
+                    &["model.int8.onnx", "model.onnx"],
+                    |s| s.contains("model") && s.ends_with(".onnx"),
+                )?;
+                let tokens = find_file_with_filter(
+                    &model_dir,
+                    &["tokens.txt"],
+                    |s| s.ends_with("tokens.txt"),
+                )?;
+                validate_model_file(&onnx)?;
+                validate_model_file(&tokens)?;
+                config.model_config.tokens = Some(tokens.display().to_string());
+                config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
+                    model: Some(onnx.display().to_string()),
+                    language: Some("en".into()),
+                    use_itn: true,
+                };
+            }
             AsrArchitecture::Ctc => {
-                let onnx = find_file(&model_dir, &["model.int8.onnx", "model.onnx"])?;
-                let tokens = find_file(&model_dir, &["tokens.txt"])?;
+                let onnx = find_file_with_filter(
+                    &model_dir,
+                    &["model.int8.onnx", "model.onnx"],
+                    |s| s.contains("model") && s.ends_with(".onnx"),
+                )?;
+                let tokens = find_file_with_filter(
+                    &model_dir,
+                    &["tokens.txt"],
+                    |s| s.ends_with("tokens.txt"),
+                )?;
+                validate_model_file(&onnx)?;
+                validate_model_file(&tokens)?;
                 config.model_config.tokens = Some(tokens.display().to_string());
                 config.model_config.nemo_ctc = OfflineNemoEncDecCtcModelConfig {
                     model: Some(onnx.display().to_string()),
@@ -1257,12 +1342,23 @@ pub struct OnlineAsrEngine {
 }
 
 fn validate_model_file(p: &Path) -> Result<()> {
+    if p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.ends_with(".part"))
+        .unwrap_or(false)
+    {
+        bail!("model file is an incomplete .part download: {}", p.display());
+    }
     let meta = std::fs::metadata(p).with_context(|| format!("reading metadata for {}", p.display()))?;
     if meta.len() == 0 {
         bail!("model file is empty: {}", p.display());
     }
-    if p.extension().map(|e| e == "onnx").unwrap_or(false) && meta.len() < 64 {
-        bail!("model file is too small to be a valid ONNX model: {}", p.display());
+    if p.extension().map(|e| e == "onnx").unwrap_or(false) && meta.len() < 4096 {
+        bail!(
+            "model file is too small ({} bytes) to be a valid ONNX weight: {}",
+            meta.len(),
+            p.display()
+        );
     }
     Ok(())
 }
@@ -1660,7 +1756,13 @@ pub fn is_hallucination(text: &str) -> bool {
 
 /// `~/.local/share/narad/models/asr/<id>/`, with spike fallback for local dev.
 pub fn resolve_model_dir(model_id: &str) -> Result<PathBuf> {
-    for candidate in candidate_dirs(model_id) {
+    let candidates = candidate_dirs(model_id);
+    for candidate in &candidates {
+        if pack_weights_valid(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    for candidate in candidates {
         if pack_looks_complete(&candidate) {
             return Ok(candidate);
         }
@@ -1679,9 +1781,26 @@ fn candidate_dirs(model_id: &str) -> Vec<PathBuf> {
     if p.is_dir() {
         dirs.push(p);
     }
-    dirs.push(xdg_asr_dir(model_id));
+    let short = model_id.rsplit('/').next().unwrap_or(model_id);
+    let trimmed = short.trim_start_matches("sherpa-onnx-");
 
-    let known_spike_names = match model_id {
+    dirs.push(xdg_asr_dir(model_id));
+    if short != model_id {
+        dirs.push(xdg_asr_dir(short));
+    }
+    if trimmed != model_id && trimmed != short {
+        dirs.push(xdg_asr_dir(trimmed));
+    }
+    if !trimmed.starts_with("sherpa-onnx-") {
+        dirs.push(xdg_asr_dir(&format!("sherpa-onnx-{trimmed}")));
+    }
+    if matches!(trimmed, "tiny" | "base" | "small" | "medium" | "large-v3") {
+        dirs.push(xdg_asr_dir(&format!("whisper-{trimmed}")));
+        dirs.push(xdg_asr_dir(&format!("whisper-{trimmed}.en")));
+        dirs.push(xdg_asr_dir(&format!("sherpa-onnx-whisper-{trimmed}")));
+    }
+
+    let known_spike_names = match trimmed {
         DEFAULT_ASR_ID => {
             vec!["sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"]
         }
@@ -1710,8 +1829,8 @@ fn candidate_dirs(model_id: &str) -> Vec<PathBuf> {
         for name in &known_spike_names {
             dirs.push(root.join(name));
         }
-        dirs.push(root.join(format!("sherpa-onnx-{model_id}")));
-        dirs.push(root.join(model_id));
+        dirs.push(root.join(format!("sherpa-onnx-{trimmed}")));
+        dirs.push(root.join(trimmed));
     }
 
     // Relative to cwd (cargo run from repo root).
@@ -1719,10 +1838,10 @@ fn candidate_dirs(model_id: &str) -> Vec<PathBuf> {
         dirs.push(PathBuf::from(format!("spikes/asr-bench/models/{name}")));
     }
     dirs.push(PathBuf::from(format!(
-        "spikes/asr-bench/models/sherpa-onnx-{model_id}"
+        "spikes/asr-bench/models/sherpa-onnx-{trimmed}"
     )));
     dirs.push(PathBuf::from(format!(
-        "spikes/asr-bench/models/{model_id}"
+        "spikes/asr-bench/models/{trimmed}"
     )));
     dirs
 }
@@ -1756,6 +1875,10 @@ fn default_threads() -> i32 {
         .min(8)
 }
 
+pub fn inference_threads() -> i32 {
+    default_threads()
+}
+
 /// Best-effort load; logs and returns None if the pack is missing.
 pub fn try_load(model_id: &str) -> Option<AsrEngine> {
     match AsrEngine::load(model_id) {
@@ -1773,7 +1896,7 @@ pub fn try_load(model_id: &str) -> Option<AsrEngine> {
 /// logs a clear install hint and leaves the XDG path absent.
 pub fn ensure_default_pack_installed(model_id: &str) {
     let xdg = xdg_asr_dir(model_id);
-    if pack_looks_complete(&xdg) {
+    if pack_weights_valid(&xdg) {
         info!(dir = %xdg.display(), model_id, "ASR pack present under XDG");
         return;
     }
@@ -1835,7 +1958,7 @@ where
                 if ft.is_file() {
                     let name = entry.file_name();
                     let s = name.to_string_lossy();
-                    if filter(&s) {
+                    if !s.ends_with(".part") && filter(&s) {
                         matches.push(entry.path());
                     }
                 }
@@ -1913,11 +2036,54 @@ pub fn pack_looks_complete(dir: &Path) -> bool {
                 )
                 .is_ok()
         }
+        AsrArchitecture::SenseVoice => {
+            find_file_with_filter(
+                dir,
+                &["model.int8.onnx", "model.onnx"],
+                |s| s.contains("model") && s.ends_with(".onnx"),
+            )
+            .is_ok()
+                && find_file_with_filter(
+                    dir,
+                    &["tokens.txt"],
+                    |s| s.ends_with("tokens.txt"),
+                )
+                .is_ok()
+        }
         AsrArchitecture::Ctc => {
             (dir.join("model.int8.onnx").is_file() || dir.join("model.onnx").is_file())
-                && dir.join("tokens.txt").is_file()
+                && find_file_with_filter(dir, &["tokens.txt"], |s| s.ends_with("tokens.txt")).is_ok()
         }
     }
+}
+
+/// Checks structural completeness AND ensures ONNX weights are non-stub (>= 4096 bytes)
+/// and no `.part` incomplete downloads remain blocking final files.
+pub fn pack_weights_valid(dir: &Path) -> bool {
+    if !pack_looks_complete(dir) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_valid_onnx = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") {
+            return false;
+        }
+        if name.ends_with(".onnx") {
+            match entry.metadata() {
+                Ok(m) if m.len() >= 4096 => has_valid_onnx = true,
+                _ => return false,
+            }
+        }
+    }
+    has_valid_onnx
 }
 
 fn find_spike_pack(model_id: &str) -> Option<PathBuf> {
@@ -2087,7 +2253,7 @@ mod tests {
         assert_eq!(detect_architecture(&ms2_dir), AsrArchitecture::Moonshine);
         assert!(pack_looks_complete(&ms2_dir));
 
-        // Whisper
+        // Whisper (small.en)
         let wh_dir = dir.path().join("wh");
         std::fs::create_dir_all(&wh_dir).unwrap();
         std::fs::write(wh_dir.join("small.en-decoder.int8.onnx"), b"").unwrap();
@@ -2095,6 +2261,33 @@ mod tests {
         std::fs::write(wh_dir.join("small.en-tokens.txt"), b"").unwrap();
         assert_eq!(detect_architecture(&wh_dir), AsrArchitecture::Whisper);
         assert!(pack_looks_complete(&wh_dir));
+
+        // Whisper (tiny multilingual layout from Hugging Face)
+        let wt_dir = dir.path().join("whisper-tiny");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("tiny-decoder.int8.onnx"), vec![0u8; 8192]).unwrap();
+        std::fs::write(wt_dir.join("tiny-encoder.int8.onnx"), vec![0u8; 8192]).unwrap();
+        std::fs::write(wt_dir.join("tiny-tokens.txt"), b"hello 1\n").unwrap();
+        assert_eq!(detect_architecture(&wt_dir), AsrArchitecture::Whisper);
+        assert!(pack_looks_complete(&wt_dir));
+        assert!(pack_weights_valid(&wt_dir));
+
+        // SenseVoice
+        let sv_dir = dir.path().join("sense-voice-zh-en");
+        std::fs::create_dir_all(&sv_dir).unwrap();
+        std::fs::write(sv_dir.join("model.int8.onnx"), vec![0u8; 8192]).unwrap();
+        std::fs::write(sv_dir.join("tokens.txt"), b"a 1\n").unwrap();
+        assert_eq!(detect_architecture(&sv_dir), AsrArchitecture::SenseVoice);
+        assert!(pack_looks_complete(&sv_dir));
+        assert!(pack_weights_valid(&sv_dir));
+
+        // Stub ONNX rejected by pack_weights_valid and validate_model_file
+        let stub_dir = dir.path().join("stub-ctc");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        std::fs::write(stub_dir.join("model.int8.onnx"), b"narad-asr-pack").unwrap();
+        std::fs::write(stub_dir.join("tokens.txt"), b"tokens").unwrap();
+        assert!(!pack_weights_valid(&stub_dir));
+        assert!(validate_model_file(&stub_dir.join("model.int8.onnx")).is_err());
 
         // CTC
         let ctc_dir = dir.path().join("ctc");
@@ -2731,5 +2924,18 @@ mod tests {
         assert!(!phrases
             .iter()
             .any(|(p, _)| p.eq_ignore_ascii_case("perverted")));
+    }
+
+    #[test]
+    fn whisper_tiny_loads_and_decodes_if_present() {
+        let Ok(dir) = resolve_model_dir("whisper-tiny") else {
+            return;
+        };
+        if !pack_weights_valid(&dir) {
+            return;
+        }
+        let engine = AsrEngine::load("whisper-tiny").expect("whisper-tiny should load cleanly");
+        let pcm = vec![0.0f32; 16_000];
+        let _ = engine.transcribe(&pcm, 16_000).expect("whisper-tiny decode");
     }
 }

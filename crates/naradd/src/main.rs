@@ -82,7 +82,26 @@ async fn main() -> Result<()> {
     info!(db = %db_path.display(), "history store ready");
 
     asr::ensure_default_pack_installed(&cfg.models.asr_english);
-    let asr_engine = asr::try_load(&cfg.models.asr_english);
+    let asr_engine = if cfg.models.asr_english.contains("streaming") {
+        None
+    } else {
+        match asr::try_load(&cfg.models.asr_english) {
+            Some(engine) => Some(engine),
+            None => {
+                if cfg.models.asr_english != asr::DEFAULT_ASR_ID {
+                    warn!(
+                        configured = %cfg.models.asr_english,
+                        fallback = asr::DEFAULT_ASR_ID,
+                        "configured ASR model failed to load; falling back to default pack"
+                    );
+                    asr::ensure_default_pack_installed(asr::DEFAULT_ASR_ID);
+                    asr::try_load(asr::DEFAULT_ASR_ID)
+                } else {
+                    None
+                }
+            }
+        }
+    };
     let audio_dir = data_dir.join("audio");
     if let Err(err) = retained::clear_partial_audio(&audio_dir) {
         warn!(%err, "clear partial audio");

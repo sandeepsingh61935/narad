@@ -3,9 +3,11 @@
 mod config;
 mod hf_client;
 
+use std::sync::Arc;
 use config::DashboardConfig;
-use hf_client::RemoteModelPack;
-use narad_dbus::{DaemonProxy, HistoryEntry, HistoryStats};
+use hf_client::{DownloadRegistry, PartialDownloadInfo, RemoteModelPack};
+use narad_dbus::{DaemonProxy, HistoryEntry, HistoryStats, ModelInfo, ModelTelemetry};
+use tauri::Emitter;
 use zbus::Connection;
 
 async fn daemon_proxy() -> Result<DaemonProxy<'static>, String> {
@@ -223,6 +225,139 @@ fn get_models_asr_dir() -> Option<std::path::PathBuf> {
     Some(base.join("narad").join("models").join("asr"))
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonModelStatus {
+    pub daemon_online: bool,
+    pub active_model_id: String,
+    pub active_model_loaded: bool,
+    pub models: Vec<ModelInfo>,
+    pub telemetry: Option<ModelTelemetry>,
+    pub partial_downloads: Vec<PartialDownloadInfo>,
+}
+
+#[tauri::command]
+async fn get_daemon_model_status() -> Result<DaemonModelStatus, String> {
+    let partials = get_models_asr_dir()
+        .map(|d| hf_client::get_partial_downloads(&d))
+        .unwrap_or_default();
+
+    let cfg_active = config::load_config()
+        .map(|c| c.models.asr_english)
+        .unwrap_or_else(|_| "parakeet-ctc-110m-int8".to_string());
+
+    if let Ok(proxy) = daemon_proxy().await {
+        let active_res = proxy.active_engine().await;
+        let models_res = proxy.list_models().await;
+        let tel_res = proxy.get_model_telemetry().await;
+
+        if let (Ok(active_id), Ok(models)) = (active_res, models_res) {
+            let telemetry = tel_res.ok();
+            let loaded = telemetry.as_ref().map(|t| t.model_loaded).unwrap_or(true);
+            return Ok(DaemonModelStatus {
+                daemon_online: true,
+                active_model_id: active_id,
+                active_model_loaded: loaded,
+                models,
+                telemetry,
+                partial_downloads: partials,
+            });
+        }
+    }
+
+    // Fallback when daemon is offline
+    let mut models = Vec::new();
+    if let Some(dir) = get_models_asr_dir() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || path.join(".download_state.json").is_file() {
+                    continue;
+                }
+                if !dir_has_valid_onnx(&path) {
+                    continue;
+                }
+                let size_bytes = dir_onnx_bytes(&path);
+                models.push(ModelInfo {
+                    id: name.clone(),
+                    name: name.clone(),
+                    architecture: "Local Model".into(),
+                    size_bytes,
+                    is_active: name == cfg_active,
+                });
+            }
+        }
+    }
+
+    Ok(DaemonModelStatus {
+        daemon_online: false,
+        active_model_id: cfg_active,
+        active_model_loaded: false,
+        models,
+        telemetry: None,
+        partial_downloads: partials,
+    })
+}
+
+#[tauri::command]
+async fn measure_active_model() -> Result<ModelTelemetry, String> {
+    let proxy = daemon_proxy().await?;
+    let active_id = proxy
+        .active_engine()
+        .await
+        .map_err(|e| format!("ActiveEngine: {e}"))?;
+    proxy
+        .benchmark(&active_id)
+        .await
+        .map_err(|e| format!("Benchmark: {e}"))?;
+    proxy
+        .get_model_telemetry()
+        .await
+        .map_err(|e| format!("GetModelTelemetry: {e}"))
+}
+
+fn dir_has_valid_onnx(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_onnx = false;
+    let mut has_tokens = false;
+    for entry in entries.flatten() {
+        let n = entry.file_name().to_string_lossy().to_string();
+        if n.ends_with(".part") {
+            return false;
+        }
+        if n.ends_with(".onnx") {
+            if let Ok(m) = entry.metadata() {
+                if m.len() >= 4096 {
+                    has_onnx = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if n.ends_with("tokens.txt") && entry.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            has_tokens = true;
+        }
+    }
+    has_onnx && has_tokens
+}
+
+fn dir_onnx_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 #[tauri::command]
 async fn get_installed_models() -> Result<Vec<String>, String> {
     if let Ok(proxy) = daemon_proxy().await {
@@ -230,11 +365,11 @@ async fn get_installed_models() -> Result<Vec<String>, String> {
             return Ok(models.into_iter().map(|m| m.id).collect());
         }
     }
-    let mut installed = vec!["parakeet-ctc-110m-int8".to_string()];
+    let mut installed = Vec::new();
     if let Some(dir) = get_models_asr_dir() {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                if entry.path().is_dir() {
+                if entry.path().is_dir() && dir_has_valid_onnx(&entry.path()) {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if !installed.contains(&name) {
                         installed.push(name);
@@ -255,9 +390,15 @@ fn validate_model_id(id: &str) -> Result<(), String> {
 
 #[tauri::command]
 async fn search_web_models(query: String) -> Result<Vec<RemoteModelPack>, String> {
-    let active_model = match config::load_config() {
-        Ok(cfg) => cfg.models.asr_english,
-        Err(_) => "parakeet-ctc-110m-int8".to_string(),
+    let active_model = match daemon_proxy().await {
+        Ok(proxy) => proxy.active_engine().await.unwrap_or_else(|_| {
+            config::load_config()
+                .map(|c| c.models.asr_english)
+                .unwrap_or_else(|_| "parakeet-ctc-110m-int8".to_string())
+        }),
+        Err(_) => config::load_config()
+            .map(|c| c.models.asr_english)
+            .unwrap_or_else(|_| "parakeet-ctc-110m-int8".to_string()),
     };
     let asr_dir = get_models_asr_dir();
     hf_client::search_models(&query, asr_dir.as_deref(), &active_model).await
@@ -266,22 +407,60 @@ async fn search_web_models(query: String) -> Result<Vec<RemoteModelPack>, String
 #[tauri::command]
 async fn set_active_model(id: String) -> Result<(), String> {
     validate_model_id(&id)?;
+    let normalized = hf_client::short_id_from_repo(&id);
     if let Ok(proxy) = daemon_proxy().await {
-        let _ = proxy.set_active_model("asr", &id).await;
+        // Attempt direct id first, then normalized id if repo-style was passed
+        if let Err(err1) = proxy.set_active_model("asr", &id).await {
+            if normalized != id {
+                proxy
+                    .set_active_model("asr", &normalized)
+                    .await
+                    .map_err(|err2| format!("Failed to activate '{id}': {err2}"))?;
+            } else {
+                return Err(format!("Failed to activate '{id}': {err1}"));
+            }
+        }
+        return Ok(());
+    }
+    // Daemon offline: verify local directory exists with valid weights before writing config
+    let has_valid = get_models_asr_dir()
+        .map(|d| dir_has_valid_onnx(&d.join(&id)) || dir_has_valid_onnx(&d.join(&normalized)))
+        .unwrap_or(false);
+    if !has_valid {
+        return Err(format!(
+            "Model '{id}' is not installed locally with valid weights."
+        ));
     }
     if let Ok(mut cfg) = config::load_config() {
-        cfg.models.asr_english = id;
-        let _ = config::save_config(&cfg);
+        cfg.models.asr_english = if get_models_asr_dir()
+            .map(|d| dir_has_valid_onnx(&d.join(&id)))
+            .unwrap_or(false)
+        {
+            id
+        } else {
+            normalized
+        };
+        config::save_config(&cfg)?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn install_model(id: String) -> Result<(), String> {
+async fn install_model(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, Arc<DownloadRegistry>>,
+    id: String,
+    repo_id: Option<String>,
+) -> Result<(), String> {
     validate_model_id(&id)?;
     let dir = get_models_asr_dir().ok_or_else(|| "Could not resolve data directory".to_string())?;
 
-    // Check if spike model folder exists to copy from locally first
+    let target_repo = repo_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| hf_client::resolve_repo_for_id(&id));
+    let model_key = hf_client::short_id_from_repo(&target_repo);
+
+    // Check if local spike directory exists and is complete
     let spike_dir = std::path::PathBuf::from(format!("spikes/asr-bench/models/{id}"));
     let spike_alt = if id == "parakeet-ctc-110m-int8" {
         Some(std::path::PathBuf::from(
@@ -290,9 +469,9 @@ async fn install_model(id: String) -> Result<(), String> {
     } else {
         None
     };
-    let local_src = if spike_dir.is_dir() {
+    let local_src = if spike_dir.is_dir() && dir_has_valid_onnx(&spike_dir) {
         Some(spike_dir)
-    } else if let Some(alt) = spike_alt.filter(|p| p.is_dir()) {
+    } else if let Some(alt) = spike_alt.filter(|p| p.is_dir() && dir_has_valid_onnx(p)) {
         Some(alt)
     } else {
         None
@@ -310,14 +489,45 @@ async fn install_model(id: String) -> Result<(), String> {
         return Ok(());
     }
 
-    // Otherwise download from Hugging Face Hub
-    let repo_id = if id.contains('/') {
-        id
-    } else {
-        format!("csukuangfj/sherpa-onnx-{id}")
-    };
-    hf_client::download_model(&repo_id, &dir, |_pct, _msg| {}).await?;
+    let ctl = registry.register(&model_key)?;
+    let reg_arc = Arc::clone(registry.inner());
+    let app_handle = app.clone();
+    let res = hf_client::download_model_resumable(&target_repo, &dir, ctl, move |progress| {
+        let _ = app_handle.emit("model-download-progress", &progress);
+    })
+    .await;
+    reg_arc.finish(&model_key);
+    res?;
     Ok(())
+}
+
+#[tauri::command]
+fn pause_model_download(
+    registry: tauri::State<'_, Arc<DownloadRegistry>>,
+    id: String,
+) -> Result<bool, String> {
+    let key = hf_client::short_id_from_repo(&id);
+    Ok(registry.pause(&key) || registry.pause(&id))
+}
+
+#[tauri::command]
+fn discard_partial_download(
+    registry: tauri::State<'_, Arc<DownloadRegistry>>,
+    id: String,
+) -> Result<(), String> {
+    let key = hf_client::short_id_from_repo(&id);
+    registry.cancel(&key);
+    registry.cancel(&id);
+    let dir = get_models_asr_dir().ok_or_else(|| "Could not resolve data directory".to_string())?;
+    hf_client::discard_partial_download(&dir, &key)
+}
+
+#[tauri::command]
+fn get_partial_downloads() -> Result<Vec<PartialDownloadInfo>, String> {
+    let Some(dir) = get_models_asr_dir() else {
+        return Ok(Vec::new());
+    };
+    Ok(hf_client::get_partial_downloads(&dir))
 }
 
 #[tauri::command]
@@ -326,9 +536,11 @@ async fn remove_model(id: String) -> Result<(), String> {
     if id == "parakeet-ctc-110m-int8" {
         return Err("Cannot remove default model parakeet-ctc-110m-int8".into());
     }
-    let active = match config::load_config() {
-        Ok(cfg) => cfg.models.asr_english,
-        Err(_) => "parakeet-ctc-110m-int8".to_string(),
+    let active = match daemon_proxy().await {
+        Ok(proxy) => proxy.active_engine().await.unwrap_or_default(),
+        Err(_) => config::load_config()
+            .map(|c| c.models.asr_english)
+            .unwrap_or_else(|_| "parakeet-ctc-110m-int8".to_string()),
     };
     if id == active {
         return Err(format!("Cannot remove active model {id}. Switch active model first."));
@@ -352,6 +564,7 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .manage(Arc::new(DownloadRegistry::default()))
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             list_history,
@@ -370,10 +583,15 @@ pub fn run() {
             session_status,
             set_paused,
             benchmark_models,
+            measure_active_model,
+            get_daemon_model_status,
             get_installed_models,
             search_web_models,
             set_active_model,
             install_model,
+            pause_model_download,
+            discard_partial_download,
+            get_partial_downloads,
             remove_model
         ])
         .run(tauri::generate_context!())

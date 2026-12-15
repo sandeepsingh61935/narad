@@ -11,18 +11,33 @@
   let showSetupModal = $state(false);
   let isTauriApp = $state(typeof window !== "undefined" && isTauri());
   let daemonConnected = $state<boolean | null>(null);
+  let activeModelName = $state("parakeet-ctc-110m-int8");
 
   async function checkDaemonConnection() {
     if (typeof window === "undefined") return;
     if (!isTauri()) {
       daemonConnected = true; // web preview mock mode
+      try {
+        const stored = localStorage.getItem("narad.model");
+        if (stored) activeModelName = stored;
+      } catch {}
       return;
     }
     try {
-      await invoke("session_status");
-      daemonConnected = true;
+      const status = await invoke<{ daemonOnline: boolean; activeModelId: string }>(
+        "get_daemon_model_status",
+      );
+      daemonConnected = status.daemonOnline;
+      if (status.activeModelId) {
+        activeModelName = status.activeModelId;
+      }
     } catch {
-      daemonConnected = false;
+      try {
+        await invoke("session_status");
+        daemonConnected = true;
+      } catch {
+        daemonConnected = false;
+      }
     }
   }
 
@@ -34,10 +49,16 @@
     function onOpenSetup() {
       showSetupModal = true;
     }
+    function onActiveModelChanged(e: Event) {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) activeModelName = detail;
+    }
     window.addEventListener("open-setup-wizard", onOpenSetup);
+    window.addEventListener("narad-active-model-changed", onActiveModelChanged);
     return () => {
       clearInterval(interval);
       window.removeEventListener("open-setup-wizard", onOpenSetup);
+      window.removeEventListener("narad-active-model-changed", onActiveModelChanged);
     };
   });
 
@@ -66,8 +87,8 @@
   const ROUTE_CONFIG: Record<string, RouteMeta> = {
     "/hud": {
       title: "Floating HUD",
-      sidebarFooter: "small · local",
-      statusbarSpacer: "small · local",
+      sidebarFooter: "local",
+      statusbarSpacer: "local",
       shortcuts: [],
     },
     "/stats": {
@@ -84,7 +105,7 @@
     "/models": {
       title: "Speech models",
       sidebarFooter: "Weights never leave this machine",
-      statusbarSpacer: "small · local",
+      statusbarSpacer: "local",
       shortcuts: [
         { kbd: "J", label: "" },
         { kbd: "K", label: "move" },
@@ -108,8 +129,8 @@
     },
     "/": {
       title: "History",
-      sidebarFooter: "small · local",
-      statusbarSpacer: "small · local",
+      sidebarFooter: "local",
+      statusbarSpacer: "local",
       shortcuts: [
         { kbd: "J", label: "" },
         { kbd: "K", label: "move" },
@@ -134,7 +155,8 @@
   }
 
   function getSidebarFooter(pathname: string): string {
-    return getRouteMeta(pathname).sidebarFooter;
+    const raw = getRouteMeta(pathname).sidebarFooter;
+    return raw === "local" ? `${activeModelName} · local` : raw;
   }
 
   function getStatusShortcuts(pathname: string): { kbd: string; label: string }[] {
@@ -142,7 +164,8 @@
   }
 
   function getStatusSpacer(pathname: string): string {
-    return getRouteMeta(pathname).statusbarSpacer;
+    const raw = getRouteMeta(pathname).statusbarSpacer;
+    return raw === "local" ? `${activeModelName} · local` : raw;
   }
 
   async function minimize() {

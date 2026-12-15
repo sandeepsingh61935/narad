@@ -54,6 +54,17 @@ describe("model-downloads store", () => {
     expect(modelDownloads.list.length).toBe(1);
   });
 
+  test("reconcileInstalled clears paused entries for installed models without clearing active ones", async () => {
+    await modelDownloads.start("whisper-tiny", "csukuangfj/sherpa-onnx-whisper-tiny");
+    await modelDownloads.start("whisper-base", "csukuangfj/sherpa-onnx-whisper-base");
+    await modelDownloads.pause("whisper-tiny");
+
+    modelDownloads.reconcileInstalled(["whisper-tiny", "whisper-base"]);
+
+    expect(modelDownloads.getFor("whisper-tiny")).toBeUndefined();
+    expect(modelDownloads.getFor("whisper-base")).toBeDefined();
+  });
+
   test("models page never disables Download buttons globally during active downloads", () => {
     const pageSrc = readFileSync(
       join(import.meta.dir, "../routes/models/+page.svelte"),

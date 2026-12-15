@@ -725,6 +725,7 @@ pub async fn download_model_resumable(
     };
 
     if file_specs.is_empty() {
+        let _ = std::fs::remove_dir(&pack_dir);
         return Err("No supported ONNX speech recognition weights found in repository".into());
     }
 

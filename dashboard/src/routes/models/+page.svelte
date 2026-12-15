@@ -377,6 +377,7 @@
         active = status.activeModelId;
         activeLoaded = status.activeModelLoaded;
         installedModels = status.models ?? [];
+        modelDownloads.reconcileInstalled(installedModels.map((m) => m.id));
         telemetry = status.telemetry;
         partials = status.partialDownloads ?? [];
 

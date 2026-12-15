@@ -34,6 +34,10 @@ class ReactiveModelDownloadsStore {
     return Object.values(this.downloads).some((d) => isActiveStatus(d.status));
   }
 
+  reconcileInstalled(installedIds: string[]) {
+    this.manager.reconcileInstalled(installedIds);
+  }
+
   getFor(id: string, repoId?: string): DownloadProgress | undefined {
     const cleanId = normalizeModelId(id);
     if (this.downloads[cleanId]) return this.downloads[cleanId];

@@ -61,6 +61,10 @@ export class ModelDownloadsManager {
     listen<DownloadProgress>("model-download-progress", (event) => {
       const payload = event.payload;
       const key = normalizeModelId(payload.modelId || payload.repoId);
+      if (payload.status === "completed") {
+        this.removeEntry(key);
+        return;
+      }
       this.setDownloads({
         ...this.downloads,
         [key]: { ...payload, modelId: key },
@@ -95,6 +99,27 @@ export class ModelDownloadsManager {
     return Object.values(this.downloads).some((d) => isActiveStatus(d.status));
   }
 
+  reconcileInstalled(installedIds: string[]) {
+    const installedSet = new Set<string>();
+    for (const id of installedIds) {
+      installedSet.add(id);
+      installedSet.add(normalizeModelId(id));
+    }
+    let changed = false;
+    const next: Record<string, DownloadProgress> = {};
+    for (const [key, entry] of Object.entries(this.downloads)) {
+      const isInstalled = installedSet.has(key) || installedSet.has(entry.modelId);
+      if (isInstalled && !isActiveStatus(entry.status)) {
+        changed = true;
+        continue;
+      }
+      next[key] = entry;
+    }
+    if (changed) {
+      this.setDownloads(next);
+    }
+  }
+
   getFor(id: string, repoId?: string): DownloadProgress | undefined {
     const cleanId = normalizeModelId(id);
     if (this.downloads[cleanId]) return this.downloads[cleanId];
@@ -106,6 +131,7 @@ export class ModelDownloadsManager {
   }
 
   private removeEntry(key: string) {
+    if (!(key in this.downloads)) return;
     const { [key]: _, ...rest } = this.downloads;
     this.setDownloads(rest);
   }

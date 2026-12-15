@@ -133,6 +133,8 @@ async fn main() -> Result<()> {
     pipeline.set_connection(conn.clone());
     pipeline.start_ibus_event_loop();
 
+    tokio::spawn(naradd::vad::ensure_silero_vad_model_async());
+
     let ibus_bridge = pipeline.ibus_bridge();
     tokio::spawn(async move {
         if let Err(err) = ibus::start_ibus_bridge(ibus_bridge).await {

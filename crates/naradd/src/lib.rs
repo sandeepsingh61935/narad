@@ -18,4 +18,5 @@ pub mod paths;
 pub mod pipeline;
 pub mod retained;
 pub mod text;
+pub mod vad;
 pub mod wakeword;

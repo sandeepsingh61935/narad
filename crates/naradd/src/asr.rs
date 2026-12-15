@@ -391,7 +391,7 @@ impl AsrEngine {
         sample_rate: i32,
         hotwords: Option<&str>,
     ) -> Result<String> {
-        if samples.is_empty() {
+        if samples.is_empty() || !crate::audio::contains_speech(samples, sample_rate) {
             return Ok(String::new());
         }
         let stream = match hotwords {
@@ -1916,6 +1916,30 @@ impl TwoTierAsrEngine {
     }
 }
 
+/// Known standalone ASR silence/noise phantom phrases (case-insensitive, stripped of outer punct).
+const PHANTOMS: &[&str] = &[
+    "thanks for watching",
+    "thank you for watching",
+    "thanks for watching!",
+    "subscribe",
+    "please subscribe",
+    "thank you",
+    "thank you very much",
+    "thanks",
+    "i'm sorry",
+    "you're welcome",
+    "goodbye",
+    "bye",
+    ".",
+    "...",
+];
+
+fn normalize_phantom_candidate(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .to_ascii_lowercase()
+}
+
 /// Drop known phantom phrases and empty/noise-only outputs (FR-ASR-5).
 pub fn is_hallucination(text: &str) -> bool {
     let t = text.trim();
@@ -1923,20 +1947,9 @@ pub fn is_hallucination(text: &str) -> bool {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    const PHANTOMS: &[&str] = &[
-        "thanks for watching",
-        "thank you for watching",
-        "thanks for watching!",
-        "subscribe",
-        "please subscribe",
-        "thank you",
-        "thanks",
-        ".",
-        "...",
-    ];
+    let stripped = normalize_phantom_candidate(t);
     for p in PHANTOMS {
-        if lower == *p || lower.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) == *p
-        {
+        if lower == *p || stripped == *p {
             return true;
         }
     }
@@ -1945,6 +1958,47 @@ pub fn is_hallucination(text: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Remove trailing standalone silence-hallucinated sentences (e.g., `"... Question mark. I'm sorry."`)
+/// without altering mid-sentence phrases like `"I'm sorry I missed that."`.
+pub fn strip_trailing_noise_phantoms(text: &str) -> String {
+    let mut current = text.trim().to_string();
+    loop {
+        if current.is_empty() {
+            return String::new();
+        }
+        if is_hallucination(&current) {
+            return String::new();
+        }
+        // Look back to the previous sentence delimiter (`.` / `?` / `!`) followed by whitespace.
+        let mut split_idx = None;
+        let bytes = current.as_bytes();
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            if matches!(bytes[i], b'.' | b'?' | b'!') && i + 1 < bytes.len() {
+                if current[i + 1..].chars().next().is_some_and(|c| c.is_whitespace()) {
+                    let tail = current[i + 1..].trim();
+                    if !tail.is_empty() {
+                        split_idx = Some(i + 1);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(idx) = split_idx else {
+            break;
+        };
+        let tail = current[idx..].trim();
+        if is_hallucination(tail) {
+            current.truncate(idx);
+            current = current.trim_end().to_string();
+            continue;
+        }
+        break;
+    }
+    current
 }
 
 /// `~/.local/share/narad/models/asr/<id>/`, with spike fallback for local dev.
@@ -2385,9 +2439,18 @@ mod tests {
         assert!(is_hallucination("   "));
         assert!(is_hallucination("Thanks for watching"));
         assert!(is_hallucination("thank you"));
+        assert!(is_hallucination("I'm sorry."));
         assert!(is_hallucination("."));
         assert!(!is_hallucination("Hello world"));
         assert!(!is_hallucination("Narad is a voice stack"));
+        assert_eq!(
+            strip_trailing_noise_phantoms("How does this work? I'm sorry. Thank you."),
+            "How does this work?"
+        );
+        assert_eq!(
+            strip_trailing_noise_phantoms("I'm sorry I missed your call."),
+            "I'm sorry I missed your call."
+        );
     }
 
     #[test]

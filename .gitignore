@@ -12,3 +12,5 @@
 *.shell-extension.zip
 # Agent scratch (SDD ledgers, review packages)
 .superpowers/
+.agents/
+prototypes/

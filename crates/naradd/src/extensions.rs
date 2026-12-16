@@ -279,6 +279,50 @@ impl SessionCommitLedger {
         self.live_emitted_chars
     }
 
+    pub fn live_emitted_text(&self) -> &str {
+        &self.live_emitted_text
+    }
+
+    /// Record a live in-place cursor replacement (e.g. stripping trailing '.' to attach '?').
+    pub fn record_live_replace(&mut self, backspace_chars: usize, replacement: &str) {
+        self.live_emitted_chars = self
+            .live_emitted_chars
+            .saturating_sub(backspace_chars)
+            .saturating_add(replacement.chars().count());
+        let cut = backspace_chars.min(self.live_emitted_text.chars().count());
+        if cut > 0 {
+            let keep = self.live_emitted_text.chars().count() - cut;
+            let byte_end = self
+                .live_emitted_text
+                .char_indices()
+                .nth(keep)
+                .map(|(i, _)| i)
+                .unwrap_or(self.live_emitted_text.len());
+            self.live_emitted_text.truncate(byte_end);
+        }
+        self.live_emitted_text.push_str(replacement);
+        self.ibus_preedit_held = false;
+    }
+
+    /// Attach a standalone spoken punctuation mark onto the end of the previous clause,
+    /// stripping any model-supplied trailing sentence punctuation first.
+    /// Returns `Some(true)` if a trailing character was popped before attaching `mark`,
+    /// `Some(false)` if appended directly, or `None` if there is no prior clause.
+    pub fn attach_trailing_punctuation_to_last_clause(&mut self, mark: &str) -> Option<bool> {
+        let last = self.raw_clauses.last_mut()?;
+        let trimmed = last.trim_end().to_string();
+        *last = trimmed;
+        let popped = last
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'));
+        if popped {
+            last.pop();
+        }
+        last.push_str(mark);
+        Some(popped)
+    }
+
     pub fn has_live_emits(&self) -> bool {
         self.live_emitted_chars > 0 || !self.raw_clauses.is_empty()
     }

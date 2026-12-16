@@ -117,6 +117,8 @@ struct PipelineInner {
     two_tier: Mutex<Option<TwoTierAsrEngine>>,
     /// Test/CI injectable Tier-2 clause decoder (takes precedence when set).
     tier2_override: Mutex<Option<Tier2ClauseFn>>,
+    /// Neural Silero VAD gate (energy fallback when model absent).
+    vad: Arc<crate::vad::VadGate>,
     ibus_engine: Arc<Mutex<crate::ibus::IbusEngineState>>,
     ibus_bridge: crate::ibus::IbusBridgeHandle,
     extensions: ExtensionRegistry,
@@ -301,6 +303,11 @@ impl PipelineHandle {
                 online_asr: Mutex::new(online_asr),
                 two_tier: Mutex::new(two_tier),
                 tier2_override: Mutex::new(None),
+                vad: Arc::new(if cfg!(test) {
+                    crate::vad::VadGate::energy_only()
+                } else {
+                    crate::vad::VadGate::new()
+                }),
                 ibus_engine,
                 ibus_bridge,
                 extensions: ExtensionRegistry::new(),
@@ -1063,6 +1070,34 @@ impl PipelineHandle {
             .unwrap_or_default()
     }
 
+    /// If `clause_raw` (after noise-phantom stripping) is a standalone spoken punctuation command
+    /// such as `"Question mark."` and a prior clause exists in this session, attach the mark onto the
+    /// prior clause instead of emitting a stray punctuated fragment.
+    /// Returns `Some((popped_prior_punct, mark))` when attached.
+    fn try_attach_cross_pause_punctuation(&self, clause_raw: &str) -> Option<(bool, &'static str)> {
+        let stripped = asr::strip_trailing_noise_phantoms(clause_raw);
+        let mark = crate::text::extract_standalone_punctuation(&stripped)?;
+        let popped = {
+            let mut st = self.inner.state.lock().ok()?;
+            let last = st.clausal_commits.last_mut()?;
+            let trimmed = last.trim_end().to_string();
+            *last = trimmed;
+            let had_punct = last
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, '.' | ',' | '?' | '!' | ';' | ':'));
+            if had_punct {
+                last.pop();
+            }
+            last.push_str(mark);
+            had_punct
+        };
+        if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+            ledger.attach_trailing_punctuation_to_last_clause(mark);
+        }
+        Some((popped, mark))
+    }
+
     /// Clean and record a finalized clause in session ledger without re-emitting already-typed text.
     fn record_cleaned_clause(&self, clause_raw: &str) -> Option<(String, bool)> {
         let mode = self
@@ -1094,6 +1129,43 @@ impl PipelineHandle {
 
     /// Clausal pause auto-commit: cleans clause, commits via IBus or persistent libei inserter (ADR-0004).
     pub async fn commit_clause(&self, clause_raw: &str) -> Option<String> {
+        if let Some((popped, mark)) = self.try_attach_cross_pause_punctuation(clause_raw) {
+            if self.live_preedit_supported() {
+                let preedit_held = self
+                    .inner
+                    .commit_ledger
+                    .lock()
+                    .map(|l| l.ibus_preedit_held())
+                    .unwrap_or(false);
+                if preedit_held {
+                    let full_draft = self.clausal_commits().join(" ");
+                    self.emit_live_preedit(&full_draft).await;
+                }
+            } else {
+                let replaceable = self
+                    .inner
+                    .commit_ledger
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.replaceable_char_count());
+                if replaceable.is_some() {
+                    let bs = if popped { 1 } else { 0 };
+                    let terminal = self.focused_is_terminal();
+                    let outcome = {
+                        let mut guard = self.inner.typing_session.lock().await;
+                        let session = guard.get_or_insert_with(StreamingTypingSession::new);
+                        session.replace_span(bs, mark, terminal).await
+                    };
+                    if matches!(outcome, InsertOutcome::Inserted) {
+                        if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
+                            ledger.record_live_replace(bs, mark);
+                        }
+                    }
+                }
+            }
+            return Some(mark.to_string());
+        }
+
         let (raw_clean, has_prior) = self.record_cleaned_clause(clause_raw)?;
         let for_insert = if has_prior {
             format!(" {raw_clean}")
@@ -1227,22 +1299,75 @@ impl PipelineHandle {
         require_listening: bool,
         emit_to_cursor: bool,
     ) -> Option<String> {
+        self.commit_clause_audio_with_overlap(
+            clause_samples,
+            next_cursor,
+            require_listening,
+            emit_to_cursor,
+            None,
+        )
+        .await
+    }
+
+    async fn commit_clause_audio_with_overlap(
+        &self,
+        clause_samples: &[f32],
+        next_cursor: usize,
+        require_listening: bool,
+        emit_to_cursor: bool,
+        prior_overlap_tail: Option<&str>,
+    ) -> Option<String> {
         if clause_samples.is_empty() {
             return None;
         }
         if require_listening && !self.is_listening() {
             return None;
         }
-        let text = self
-            .transcribe_clause_pcm(clause_samples.to_vec())
+        let has_override = self
+            .inner
+            .tier2_override
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let gated_pcm: Vec<f32> = if has_override {
+            audio::trim_silence(clause_samples, audio::TARGET_SAMPLE_RATE).unwrap_or_default()
+        } else {
+            self.inner
+                .vad
+                .extract_speech_pcm(clause_samples)
+                .unwrap_or_default()
+        };
+        if gated_pcm.is_empty() {
+            if let Ok(mut st) = self.inner.state.lock() {
+                st.clause_start_sample = st.clause_start_sample.max(next_cursor);
+            }
+            if let Ok(mut ibus) = self.inner.ibus_engine.lock() {
+                ibus.hide_preedit();
+            }
+            return None;
+        }
+        let raw_text = self
+            .transcribe_clause_pcm(gated_pcm)
             .await
             .ok()?;
+        let text = match prior_overlap_tail {
+            Some(prev) => merge_overlap_words(prev, &raw_text),
+            None => raw_text,
+        };
         // Re-check after await: stop may have flipped LISTENING → PROCESSING mid-decode.
         if require_listening && !self.is_listening() {
             return None;
         }
+        if text.trim().is_empty() {
+            if let Ok(mut st) = self.inner.state.lock() {
+                st.clause_start_sample = st.clause_start_sample.max(next_cursor);
+            }
+            return None;
+        }
         let committed = if emit_to_cursor {
             self.commit_clause(&text).await?
+        } else if let Some((_, mark)) = self.try_attach_cross_pause_punctuation(&text) {
+            mark.to_string()
         } else {
             self.record_cleaned_clause(&text).map(|(c, _)| c)?
         };
@@ -1927,14 +2052,24 @@ impl PipelineHandle {
     }
 
     /// Slice capture PCM `[clause_start_sample, scanned)` for Tier-2 commit.
-    fn copy_clause_pcm(&self, scanned: usize) -> Option<(Vec<f32>, usize, usize)> {
+    fn copy_clause_pcm_with_overlap(
+        &self,
+        scanned: usize,
+        left_overlap_samples: usize,
+    ) -> Option<(Vec<f32>, usize, usize, bool)> {
         let st = self.inner.state.lock().ok()?;
         let start = st.clause_start_sample;
         let capture = st.capture.as_ref()?;
-        let (from_start, end) = capture.copy_from(start);
+        let has_overlap = start > 0 && left_overlap_samples > 0;
+        let fetch_start = if has_overlap {
+            start.saturating_sub(left_overlap_samples)
+        } else {
+            start
+        };
+        let (from_fetch, end) = capture.copy_from(fetch_start);
         let end = end.min(scanned).max(start);
-        let len = end.saturating_sub(start).min(from_start.len());
-        Some((from_start[..len].to_vec(), start, end))
+        let len = end.saturating_sub(fetch_start).min(from_fetch.len());
+        Some((from_fetch[..len].to_vec(), start, end, has_overlap))
     }
 
     /// Pumps audio frames incrementally into OnlineAsrStream and emits live cursor pre-edit / typing.
@@ -2150,8 +2285,12 @@ impl PipelineHandle {
                     }
                 } else if !current_hypothesis.trim().is_empty() {
                     if has_tier2 {
-                        if silence_dur >= pause_threshold {
-                            if let Some((pcm, _start, end)) = handle.copy_clause_pcm(scanned) {
+                        let turn_samples = scanned.saturating_sub(handle.clause_start_sample());
+                        let turn_pause = Duration::from_millis(crate::vad::TURN_PAUSE_THRESHOLD_MS);
+                        if turn_samples >= MAX_SINGLE_PASS_TURN_SAMPLES && silence_dur >= turn_pause {
+                            if let Some((pcm, _start, end, has_overlap)) =
+                                handle.copy_clause_pcm_with_overlap(scanned, LEFT_OVERLAP_SAMPLES)
+                            {
                                 let hyp = current_hypothesis.clone();
                                 let already_typed = !handle.live_preedit_supported()
                                     && fallback_strategy == FallbackTypingStrategy::LocalAgreement
@@ -2172,13 +2311,18 @@ impl PipelineHandle {
                                         handle.emit_live_typing(&t).await;
                                     }
                                 }
+                                let prior_tail = if has_overlap {
+                                    handle.clausal_commits().last().cloned()
+                                } else {
+                                    None
+                                };
                                 let commit_res = handle
-                                    .try_pump_clausal_tier2_commit_with_emit(
-                                        silence_dur,
+                                    .commit_clause_audio_with_overlap(
                                         &pcm,
                                         end,
-                                        &hyp,
+                                        true,
                                         !already_typed,
+                                        prior_tail.as_deref(),
                                     )
                                     .await;
                                 match commit_res {
@@ -2206,7 +2350,7 @@ impl PipelineHandle {
                                             last_partial.clear();
                                         } else {
                                             warn!(
-                                                "Tier-2 clausal commit failed or skipped; retaining pre-edit and clause cursor"
+                                                "Tier-2 long-turn chunk commit failed or skipped; retaining pre-edit and clause cursor"
                                             );
                                         }
                                     }
@@ -2469,42 +2613,65 @@ impl PipelineHandle {
             .retain_audio
             .then(|| samples_16k.clone());
 
+        let mut tier2_reconciled_tail = false;
         if use_tier2_stop {
-            if la_emitted_tail {
-                let tail_text = self
-                    .inner
-                    .agreement
-                    .lock()
-                    .ok()
-                    .and_then(|mut ag| ag.flush_remaining(trailing_preedit.as_deref()));
-                if let Some(t) = tail_text {
-                    self.emit_live_typing(&t).await;
-                }
-            }
             // Re-read after capture stop: an in-flight pump commit may have advanced the cursor.
             let clause_start = self.clause_start_sample();
-            let tail = select_stop_tail_samples(&samples_16k, clause_start);
+            let has_long_overlap =
+                samples_16k.len() > MAX_SINGLE_PASS_TURN_SAMPLES && clause_start > 0;
+            let tail = select_reconcile_turn_samples(&samples_16k, clause_start, has_long_overlap);
+            let prior_tail = if has_long_overlap {
+                self.clausal_commits().last().cloned()
+            } else {
+                None
+            };
             let mut tier2_ok = false;
             if !tail.is_empty() {
                 let next = samples_16k.len();
                 tier2_ok = self
-                    .commit_clause_audio_gated(tail, next, false, !la_emitted_tail)
+                    .commit_clause_audio_with_overlap(
+                        tail,
+                        next,
+                        false,
+                        !la_emitted_tail,
+                        prior_tail.as_deref(),
+                    )
                     .await
                     .is_some();
+                tier2_reconciled_tail = tier2_ok;
                 if !tier2_ok {
                     warn!(
                         clause_start,
                         tail_n = tail.len(),
-                        "tier2 stop tail commit produced no text"
+                        "tier2 stop turn decode produced no text"
                     );
                 }
             }
             if !tier2_ok && la_emitted_tail {
-                if let Some(ref pre) = trailing_preedit {
-                    self.record_cleaned_clause(pre);
+                let has_override = self
+                    .inner
+                    .tier2_override
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                let tail_has_speech = !tail.is_empty()
+                    && (has_override || self.inner.vad.extract_speech_pcm(tail).is_some());
+                if tail_has_speech {
+                    let tail_text = self
+                        .inner
+                        .agreement
+                        .lock()
+                        .ok()
+                        .and_then(|mut ag| ag.flush_remaining(trailing_preedit.as_deref()));
+                    if let Some(t) = tail_text {
+                        self.emit_live_typing(&t).await;
+                    }
+                    if let Some(ref pre) = trailing_preedit {
+                        self.record_cleaned_clause(pre);
+                    }
                 }
             }
-            if !self.session_rewrites_full_utterance() {
+            if !self.session_rewrites_full_utterance() || !tier2_ok {
                 self.emit_live_preedit("").await;
             }
         }
@@ -2517,6 +2684,21 @@ impl PipelineHandle {
                 .map_err(|e| format!("state lock: {e}"))?;
             std::mem::take(&mut st.clausal_commits)
         };
+
+        if clausal_commits.is_empty() && use_tier2_stop {
+            if let Some(chars) = self
+                .inner
+                .commit_ledger
+                .lock()
+                .ok()
+                .and_then(|l| l.replaceable_char_count())
+            {
+                let terminal = self.focused_is_terminal();
+                let mut guard = self.inner.typing_session.lock().await;
+                let sess = guard.get_or_insert_with(StreamingTypingSession::new);
+                let _ = sess.replace_span(chars, "", terminal).await;
+            }
+        }
 
         if !clausal_commits.is_empty() {
             let terminal = self.focused_is_terminal();
@@ -2547,14 +2729,25 @@ impl PipelineHandle {
                 .run_with_fallback(&ext_ctx, DEFAULT_EXTENSION_TIMEOUT)
                 .await;
 
-            let (ibus_held, replaceable_chars) = self
+            let (ibus_held, replaceable_chars, live_differs) = self
                 .inner
                 .commit_ledger
                 .lock()
-                .map(|l| (l.ibus_preedit_held(), l.replaceable_char_count()))
-                .unwrap_or((false, None));
+                .map(|l| {
+                    (
+                        l.ibus_preedit_held(),
+                        l.replaceable_char_count(),
+                        l.live_emitted_text() != ext_res.final_text,
+                    )
+                })
+                .unwrap_or((false, None, false));
 
-            if ext_res.replaced {
+            if ext_res.replaced
+                || (use_tier2_stop
+                    && tier2_reconciled_tail
+                    && ext_res.error.is_none()
+                    && live_differs)
+            {
                 if self.live_preedit_supported() && ibus_held {
                     let _ = self.inner.ibus_bridge.emit_commit(&ext_res.final_text).await;
                 } else if let Some(chars) = replaceable_chars {
@@ -2566,7 +2759,7 @@ impl PipelineHandle {
                     if matches!(outcome, InsertOutcome::Copied) {
                         self.set_outcome_detail(insert::paste_hint(terminal));
                     }
-                } else {
+                } else if ext_res.replaced {
                     let _ = insert::insert_text(&ext_res.final_text, terminal).await;
                 }
             } else if self.live_preedit_supported() && ibus_held {
@@ -2834,7 +3027,9 @@ impl PipelineHandle {
         mode: &str,
         selection_ctx: Option<String>,
     ) -> Option<crate::cleanup::CleanupResult> {
-        if asr::is_hallucination(raw) {
+        let stripped_phantoms = asr::strip_trailing_noise_phantoms(raw);
+        let raw = stripped_phantoms.trim();
+        if raw.is_empty() || asr::is_hallucination(raw) {
             return None;
         }
 
@@ -3738,12 +3933,17 @@ fn elapsed_since(now: Instant, then: Instant) -> Duration {
     now.checked_duration_since(then).unwrap_or(Duration::ZERO)
 }
 
-/// Hard cap for stop-path Tier-2 decode (ADR-0011 soft ceiling / stop-latency budget).
+/// Maximum continuous turn kept for single-pass Tier-2 Stop reconciliation (20s @ 16 kHz).
+const MAX_SINGLE_PASS_TURN_SAMPLES: usize = 20 * (audio::TARGET_SAMPLE_RATE as usize);
+
+/// Left audio overlap carried across >20s chunk splits so boundary words stay intact (1.5s @ 16 kHz).
+const LEFT_OVERLAP_SAMPLES: usize = (1.5 * audio::TARGET_SAMPLE_RATE as f64) as usize;
+
+/// Hard cap for legacy 1.5s stop-tail tests (ADR-0011).
 const MAX_STOP_TAIL_SAMPLES: usize = (1.5 * audio::TARGET_SAMPLE_RATE as f64) as usize; // 24_000 @ 16 kHz
 
-/// Stop-path PCM for Tier-2: uncommitted clause (`clause_start_sample..`), hard-capped to ≤1.5s.
-///
-/// When the clause buffer is longer than 1.5s, keep the **final** 1.5s (matches poc-comparative).
+/// Legacy stop-path helper retained for unit-test coverage of ≤1.5s tail slicing.
+#[allow(dead_code)]
 fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> &[f32] {
     let start = clause_start_sample.min(samples_16k.len());
     let tail = &samples_16k[start..];
@@ -3752,6 +3952,55 @@ fn select_stop_tail_samples(samples_16k: &[f32], clause_start_sample: usize) -> 
     } else {
         tail
     }
+}
+
+/// Full-utterance Tier-2 turn window: keeps up to 20s of uncommitted speech (`clause_start_sample..`),
+/// optionally prepending `LEFT_OVERLAP_SAMPLES` when continuing a >20s chunk split.
+fn select_reconcile_turn_samples(
+    samples_16k: &[f32],
+    clause_start_sample: usize,
+    include_left_overlap: bool,
+) -> &[f32] {
+    let clamped = clause_start_sample.min(samples_16k.len());
+    let start = if include_left_overlap && clamped > 0 {
+        clamped.saturating_sub(LEFT_OVERLAP_SAMPLES)
+    } else {
+        clamped
+    };
+    let slice = &samples_16k[start..];
+    if slice.len() > MAX_SINGLE_PASS_TURN_SAMPLES {
+        &slice[slice.len() - MAX_SINGLE_PASS_TURN_SAMPLES..]
+    } else {
+        slice
+    }
+}
+
+/// Strip duplicated boundary words from `next_chunk` when `next_chunk` was decoded with
+/// `LEFT_OVERLAP_SAMPLES` prepended from the tail of `prior_chunk`.
+fn merge_overlap_words(prior_chunk: &str, next_chunk: &str) -> String {
+    let core = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase()
+    };
+    let prior_words: Vec<String> = prior_chunk
+        .split_whitespace()
+        .map(core)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let next_tokens: Vec<&str> = next_chunk.split_whitespace().collect();
+    if prior_words.is_empty() || next_tokens.is_empty() {
+        return next_chunk.trim().to_string();
+    }
+    let next_cores: Vec<String> = next_tokens.iter().map(|t| core(t)).collect();
+    let max_k = prior_words.len().min(next_cores.len()).min(12);
+    for k in (1..=max_k).rev() {
+        let suffix = &prior_words[prior_words.len() - k..];
+        let prefix = &next_cores[..k];
+        if suffix == prefix && (k >= 2 || prefix[0].len() >= 4) {
+            return next_tokens[k..].join(" ");
+        }
+    }
+    next_chunk.trim().to_string()
 }
 
 impl PipelineHandle {
@@ -6118,6 +6367,194 @@ mod tests {
             assert_eq!(entry.final_text, "raw spoken words");
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn vad_gate_drops_digital_silence_without_calling_tier2() {
+        let (_dir, pipe) = test_pipe();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        pipe.set_tier2_override(Arc::new(move |_samples: &[f32]| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok("I'm sorry.".to_string())
+        }));
+        {
+            let mut st = pipe.inner.state.lock().expect("state");
+            st.dbus_state = SessionState::LISTENING.to_string();
+            st.clause_start_sample = 0;
+        }
+        let silence = vec![0.0f32; 16_000];
+        let res = pipe.commit_clause_audio(&silence, 16_000, "").await;
+        assert!(res.is_none(), "silent buffer must be dropped before ASR");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Tier-2 decoder must never be called on silence"
+        );
+        assert_eq!(pipe.clause_start_sample(), 16_000);
+    }
+
+    #[tokio::test]
+    async fn stop_reconciles_non_ibus_local_agreement_span_with_full_tier2_output() {
+        let (_dir, pipe) = test_pipe();
+        pipe.set_tier2_override(Arc::new(|_samples: &[f32]| {
+            Ok("Hello world. I'm sorry.".to_string())
+        }));
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            let pcm = vec![0.2f32; 16_000];
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+                st.listen_started = Some(Instant::now());
+                st.clause_start_sample = 0;
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm));
+            }
+            {
+                let mut ag = pipe.inner.agreement.lock().expect("ag");
+                ag.push("hello wurld extra");
+                ag.push("hello wurld again");
+            }
+            {
+                let mut ledger = pipe.inner.commit_ledger.lock().expect("ledger");
+                ledger.record_live_emit("hello wurld", crate::extensions::LiveChannel::LibeiDirect);
+            }
+
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(pipe.snapshot_props().expect("props").0, SessionState::INSERTED);
+
+            let log = pasted.lock().expect("pasted").clone();
+            assert_eq!(
+                log,
+                vec!["<<BS:11>>".to_string(), "Hello world.".to_string()],
+                "Stop must replace live Zipformer span with clean Tier-2 output stripped of trailing noise phantom: {log:?}"
+            );
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert_eq!(entry.final_text, "Hello world.");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cross_pause_standalone_question_mark_attaches_to_prior_clause() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.utterance_mode = "plain".to_string();
+            }
+            let first = pipe.commit_clause("Wouldn't it.").await;
+            assert_eq!(first.as_deref(), Some("Wouldn't it."));
+
+            let second = pipe.commit_clause("Question mark. I'm sorry.").await;
+            assert_eq!(second.as_deref(), Some("?"));
+            assert_eq!(pipe.clausal_commits(), vec!["Wouldn't it?".to_string()]);
+
+            let log = pasted.lock().expect("pasted").clone();
+            assert_eq!(
+                log,
+                vec![
+                    "Wouldn't it.".to_string(),
+                    "<<BS:1>>".to_string(),
+                    "?".to_string(),
+                ]
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn merge_overlap_words_deduplicates_chunk_boundary_without_truncating_new_words() {
+        assert_eq!(
+            merge_overlap_words(
+                "We focus on the interface",
+                "on the interface. Make it clean."
+            ),
+            "Make it clean."
+        );
+        assert_eq!(
+            merge_overlap_words("Already clean.", "Completely new sentence."),
+            "Completely new sentence."
+        );
+        assert_eq!(
+            merge_overlap_words("End on interface", "interface"),
+            ""
+        );
+    }
+
+    #[test]
+    fn select_reconcile_turn_samples_keeps_20s_turn_and_prepends_overlap_on_split() {
+        let sr = audio::TARGET_SAMPLE_RATE as usize;
+        let ten_sec = vec![0.1f32; 10 * sr];
+        assert_eq!(
+            select_reconcile_turn_samples(&ten_sec, 0, false).len(),
+            ten_sec.len()
+        );
+        let twenty_five_sec = vec![0.1f32; 25 * sr];
+        let second_chunk =
+            select_reconcile_turn_samples(&twenty_five_sec, 20 * sr, true);
+        assert_eq!(second_chunk.len(), 5 * sr + LEFT_OVERLAP_SAMPLES);
+    }
+
+    #[test]
+    #[ignore = "uses local ~/.local/share/narad/audio/120.wav, silero_vad.onnx, and Parakeet TDT"]
+    fn real_silero_vad_and_parakeet_tdt_clean_120_wav() {
+        let home = std::env::var("HOME").expect("HOME");
+        let wav_path = PathBuf::from(&home).join(".local/share/narad/audio/120.wav");
+        if !wav_path.is_file() {
+            eprintln!("skip: {:?} not found", wav_path);
+            return;
+        }
+        let bytes = std::fs::read(&wav_path).expect("read 120.wav");
+        let raw_pcm_i16 = crate::retained::decode_pcm16_wav(&bytes).expect("decode 120.wav");
+        let raw_pcm: Vec<f32> = raw_pcm_i16.iter().map(|&s| s as f32 / 32768.0).collect();
+
+        let mut denoiser = crate::denoise::StreamingDenoiser::new();
+        let mut conditioned = Vec::with_capacity(raw_pcm.len());
+        for chunk in raw_pcm.chunks(1600) {
+            conditioned.extend_from_slice(&denoiser.process_chunk(chunk));
+        }
+        conditioned.extend_from_slice(&denoiser.flush());
+
+        let vad = crate::vad::VadGate::new();
+        assert!(vad.is_silero_active(), "Silero VAD must be active");
+        let voiced = vad
+            .extract_speech_pcm(&conditioned)
+            .expect("120.wav contains speech");
+
+        let two_tier = asr::TwoTierAsrEngine::try_load().expect("local TwoTierAsrEngine");
+        let decoded = two_tier
+            .transcribe_clause(&voiced)
+            .expect("Parakeet TDT decode");
+
+        let (_dir, pipe) = test_pipe();
+        let plain_out = pipe
+            .accepted_transcript(&decoded, "plain")
+            .map(|r| r.text)
+            .unwrap_or_default();
+        let clean_out = pipe
+            .accepted_transcript(&decoded, "clean")
+            .map(|r| r.text)
+            .unwrap_or_default();
+
+        println!(
+            "[120.wav] raw={:.2}s voiced={:.2}s",
+            raw_pcm.len() as f64 / 16000.0,
+            voiced.len() as f64 / 16000.0
+        );
+        println!("[120.wav decoded]: {decoded}");
+        println!("[120.wav plain]:   {plain_out}");
+        println!("[120.wav clean]:   {clean_out}");
+
+        assert!(!plain_out.to_ascii_lowercase().contains("i'm sorry"));
+        assert!(!clean_out.to_ascii_lowercase().contains("i'm sorry"));
+        assert!(!clean_out.contains("Editor"));
     }
 }
 

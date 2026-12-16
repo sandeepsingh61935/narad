@@ -289,9 +289,6 @@ impl ContextBiasingTrie {
                     self.insert(part, APP_PROFILE_BOOST);
                 }
             }
-            if !profile.mode.is_empty() && profile.mode != "plain" {
-                self.insert(&profile.mode, APP_PROFILE_BOOST);
-            }
         }
 
         // 2. Custom Dictionary (boost = 2.5)
@@ -495,7 +492,6 @@ mod tests {
         let mut ctx_trie = ContextBiasingTrie::new();
         let app_prof = crate::config::AppProfile {
             app_id: "com.visualstudio.code".into(),
-            mode: "code".into(),
             paste_with_shift: None,
         };
         let custom_dict = vec!["kubernetes".to_string(), "transducer".to_string()];

@@ -48,10 +48,8 @@ impl ProsodicPunctuationAction {
 /// - Falling pitch + silence >= 380ms -> auto-period ('.') + capitalize next token.
 /// - Rising pitch + silence >= 250ms -> auto-question mark ('?') + capitalize next token.
 /// - Level pitch + pause 160..380ms -> auto-comma (',').
-/// - In `Code` mode, disables prosodic punctuation to preserve exact code syntax.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProsodicPunctuationTrigger {
-    mode: String,
     last_intonation: Option<ProsodicEvent>,
     accumulated_silence: Duration,
     triggered_in_current_pause: bool,
@@ -60,32 +58,18 @@ pub struct ProsodicPunctuationTrigger {
 
 impl Default for ProsodicPunctuationTrigger {
     fn default() -> Self {
-        Self::new("plain")
+        Self::new()
     }
 }
 
 impl ProsodicPunctuationTrigger {
-    pub fn new(mode: &str) -> Self {
+    pub fn new() -> Self {
         Self {
-            mode: mode.to_string(),
             last_intonation: None,
             accumulated_silence: Duration::ZERO,
             triggered_in_current_pause: false,
             capitalize_next: false,
         }
-    }
-
-    pub fn set_mode(&mut self, mode: &str) {
-        self.mode = mode.to_string();
-    }
-
-    #[allow(dead_code)]
-    pub fn mode(&self) -> &str {
-        &self.mode
-    }
-
-    pub fn is_code_mode(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("code")
     }
 
     pub fn reset(&mut self) {
@@ -130,9 +114,6 @@ impl ProsodicPunctuationTrigger {
     }
 
     fn evaluate_trigger(&mut self) -> Option<ProsodicPunctuationAction> {
-        if self.is_code_mode() {
-            return None;
-        }
         if self.triggered_in_current_pause {
             return None;
         }
@@ -397,7 +378,7 @@ mod tests {
 
     #[test]
     fn prosodic_punctuation_trigger_state_transitions() {
-        let mut trigger = ProsodicPunctuationTrigger::new("plain");
+        let mut trigger = ProsodicPunctuationTrigger::new();
 
         // 1. Falling intonation + silence >= 380ms -> '.' + capitalize next
         trigger.feed_event(ProsodicEvent::FallingIntonation);
@@ -426,18 +407,9 @@ mod tests {
         assert!(!act.capitalize_next);
 
         // 4. Level continuation pause outside 160..380ms -> no comma
-        let mut trigger2 = ProsodicPunctuationTrigger::new("plain");
+        let mut trigger2 = ProsodicPunctuationTrigger::new();
         trigger2.feed_event(ProsodicEvent::LevelContinuation);
         assert!(trigger2.feed_event(ProsodicEvent::Silence(Duration::from_millis(100))).is_none());
-
-        // 5. Code mode disables prosodic auto-punctuation
-        trigger.set_mode("code");
-        trigger.feed_event(ProsodicEvent::FallingIntonation);
-        assert!(trigger.feed_event(ProsodicEvent::Silence(Duration::from_millis(500))).is_none());
-        trigger.feed_event(ProsodicEvent::RisingIntonation);
-        assert!(trigger.feed_event(ProsodicEvent::Silence(Duration::from_millis(500))).is_none());
-        trigger.feed_event(ProsodicEvent::LevelContinuation);
-        assert!(trigger.feed_event(ProsodicEvent::Silence(Duration::from_millis(200))).is_none());
     }
 
     #[test]

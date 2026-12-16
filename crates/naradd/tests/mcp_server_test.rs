@@ -166,7 +166,7 @@ async fn test_mcp_tools_list() {
     // Check schema for narad_dictate
     let dictate_tool = tools.iter().find(|t| t["name"] == "narad_dictate").unwrap();
     assert!(dictate_tool["inputSchema"]["properties"]["action"].is_object());
-    assert!(dictate_tool["inputSchema"]["properties"]["mode"].is_object());
+    assert!(dictate_tool["inputSchema"]["properties"].get("mode").is_none());
     assert_eq!(dictate_tool["inputSchema"]["required"], json!(["action"]));
 
     // Check schema for narad_add_vocabulary
@@ -193,15 +193,14 @@ async fn test_mcp_tools_call_all_five_tools() {
         .await;
     client.notify("notifications/initialized", None).await;
 
-    // 1. Test `narad_dictate`: actions ("start", "stop", "cancel"), optional "mode"
+    // 1. Test `narad_dictate`: actions ("start", "stop", "cancel")
     let start_resp = client
         .call(
             "tools/call",
             Some(json!({
                 "name": "narad_dictate",
                 "arguments": {
-                    "action": "start",
-                    "mode": "code"
+                    "action": "start"
                 }
             })),
         )
@@ -209,7 +208,7 @@ async fn test_mcp_tools_call_all_five_tools() {
     let start_res = start_resp.get("result").expect("start result");
     assert_eq!(start_res.get("isError"), None);
     let start_text = start_res["content"][0]["text"].as_str().unwrap();
-    assert!(start_text.contains("code"));
+    assert!(start_text.contains("started"));
 
     // Verify system state reflects 'listening'
     let status_after_start = client
@@ -224,7 +223,7 @@ async fn test_mcp_tools_call_all_five_tools() {
     let status_text = status_after_start["result"]["content"][0]["text"].as_str().unwrap();
     let status_json: serde_json::Value = serde_json::from_str(status_text).unwrap();
     assert_eq!(status_json["state"], "listening");
-    assert_eq!(status_json["active_mode"], "code");
+    assert_eq!(status_json.get("active_mode"), None);
 
     // Stop dictate
     let stop_resp = client
@@ -455,7 +454,7 @@ async fn test_mcp_tools_call_all_five_tools() {
 
     assert_eq!(status["state"], "idle");
     assert_eq!(status["active_model"], "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8");
-    assert_eq!(status["active_mode"], "code");
+    assert_eq!(status.get("active_mode"), None);
 
     let hw = status.get("hardware_capabilities").expect("hardware_capabilities");
     assert!(hw.get("arch").is_some());

@@ -48,20 +48,11 @@ impl DaemonIpc {
 
 #[interface(name = "dev.narad.Daemon")]
 impl DaemonIpc {
-    async fn start(
-        &self,
-        mode: &str,
-        #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
-    ) -> zbus::fdo::Result<()> {
+    async fn start(&self, #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>) -> zbus::fdo::Result<()> {
         if self.pipeline.transcribing() {
             return Err(zbus::fdo::Error::Failed("transcription in progress".into()));
         }
-        let mode = if mode.is_empty() {
-            None
-        } else {
-            Some(mode.to_string())
-        };
-        self.pipeline.request_start(mode);
+        self.pipeline.request_start();
         Ok(())
     }
 
@@ -99,18 +90,12 @@ impl DaemonIpc {
 
     async fn toggle(
         &self,
-        mode: &str,
         #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         if !self.pipeline.is_listening() && self.pipeline.transcribing() {
             return Err(zbus::fdo::Error::Failed("transcription in progress".into()));
         }
-        let mode = if mode.is_empty() {
-            None
-        } else {
-            Some(mode.to_string())
-        };
-        self.pipeline.request_toggle(mode);
+        self.pipeline.request_toggle();
         Ok(())
     }
 
@@ -126,11 +111,10 @@ impl DaemonIpc {
         limit: u32,
         from_day: &str,
         to_day: &str,
-        mode: &str,
         app_id: &str,
         src_lang: &str,
     ) -> zbus::fdo::Result<Vec<HistoryEntry>> {
-        let prepared = history_filter(from_day, to_day, mode, app_id, src_lang)
+        let prepared = history_filter(from_day, to_day, app_id, src_lang)
             .map_err(zbus::fdo::Error::Failed)?;
         if prepared.match_none {
             return Ok(Vec::new());
@@ -186,16 +170,14 @@ impl DaemonIpc {
     async fn transcribe(
         &self,
         path: &str,
-        mode: &str,
         dst_lang: &str,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<i64> {
         let path = path.to_string();
-        let mode = mode.to_string();
         let dst_lang = dst_lang.to_string();
         let pipeline = self.pipeline.clone();
         let new_id =
-            tokio::task::spawn_blocking(move || pipeline.transcribe(&path, &mode, &dst_lang))
+            tokio::task::spawn_blocking(move || pipeline.transcribe(&path, &dst_lang))
                 .await
                 .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?
                 .map_err(zbus::fdo::Error::Failed)?;
@@ -208,15 +190,13 @@ impl DaemonIpc {
     async fn retranscribe(
         &self,
         id: i64,
-        mode: &str,
         model_id: &str,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<i64> {
-        let mode = mode.to_string();
         let model_id = model_id.to_string();
         let pipeline = self.pipeline.clone();
         let new_id =
-            tokio::task::spawn_blocking(move || pipeline.retranscribe(id, &mode, &model_id))
+            tokio::task::spawn_blocking(move || pipeline.retranscribe(id, &model_id))
                 .await
                 .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?
                 .map_err(zbus::fdo::Error::Failed)?;
@@ -301,21 +281,8 @@ impl DaemonIpc {
     async fn partial_transcript(emitter: &SignalEmitter<'_>, text: &str) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn mode(&self) -> zbus::fdo::Result<String> {
-        let (_, mode, _, _) = self.pipeline.snapshot_props().map_err(lock_err)?;
-        Ok(mode)
-    }
-
-    #[zbus(property)]
-    async fn set_mode(&self, value: &str) -> zbus::fdo::Result<()> {
-        self.pipeline
-            .set_mode(value)
-            .map_err(zbus::fdo::Error::Failed)
-    }
-
-    #[zbus(property)]
     async fn paused(&self) -> zbus::fdo::Result<bool> {
-        let (_, _, paused, _) = self.pipeline.snapshot_props().map_err(lock_err)?;
+        let (_, paused, _) = self.pipeline.snapshot_props().map_err(lock_err)?;
         Ok(paused)
     }
 
@@ -331,7 +298,7 @@ impl DaemonIpc {
 
     #[zbus(property)]
     async fn hud_visible(&self) -> zbus::fdo::Result<bool> {
-        let (_, _, _, hud) = self.pipeline.snapshot_props().map_err(lock_err)?;
+        let (_, _, hud) = self.pipeline.snapshot_props().map_err(lock_err)?;
         Ok(hud)
     }
 

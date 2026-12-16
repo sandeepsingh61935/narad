@@ -304,7 +304,7 @@ async fn test_rapid_hotkey_cycling_50_toggles() {
     // Rapid toggle loop: 50 toggles in rapid succession (under 5 seconds per ARCHITECTURE §10.4)
     let toggle_future = async {
         for _ in 0..50 {
-            pipeline.request_toggle(None);
+            pipeline.request_toggle();
             tokio::task::yield_now().await;
         }
     };
@@ -314,7 +314,7 @@ async fn test_rapid_hotkey_cycling_50_toggles() {
         .expect("Rapid hotkey cycling deadlocked or hung the runtime");
 
     // Pipeline must remain responsive and in a valid state
-    let (st, _, _, _) = pipeline.snapshot_props().expect("snapshot");
+    let (st, _, _) = pipeline.snapshot_props().expect("snapshot");
     assert!(
         st == narad_dbus::SessionState::IDLE
             || st == narad_dbus::SessionState::LISTENING
@@ -456,7 +456,7 @@ async fn streaming_chunks_emit_preedit_and_clausal_pause_commits_tier2() {
             .expect("≥350ms pause must commit via Tier-2 path");
 
         assert!(
-            committed.starts_with("tier2-commit-"),
+            committed.starts_with("Tier2-commit-"),
             "final text must be Tier-2 stub, got {committed}"
         );
         assert!(

@@ -1023,7 +1023,7 @@ fn test_acoustic_friction_case_4_homophone_resolution() {
     assert_eq!(cleaned, "They're going to put their bags over there.");
 
     // Verify GroundingGuard safely whitelists this homophone resolution without flagging
-    let guard_res = apply_cleanup(&formatted_ambiguous, "clean");
+    let guard_res = apply_cleanup(&formatted_ambiguous);
     assert_eq!(guard_res.text, "They're going to put their bags over there.");
     assert!(
         !guard_res.flagged,
@@ -1061,7 +1061,7 @@ fn test_acoustic_friction_case_5_prosodic_question_vs_period() {
         "ProsodyTracker must detect FallingIntonation from falling pitch sweep"
     );
 
-    let mut trigger_fall = ProsodicPunctuationTrigger::new("clean");
+    let mut trigger_fall = ProsodicPunctuationTrigger::new();
     trigger_fall.feed_event(ProsodicEvent::FallingIntonation);
     // Pause >= 380 ms triggers period
     let action_fall = trigger_fall.feed_pause(Duration::from_millis(400));
@@ -1104,7 +1104,7 @@ fn test_acoustic_friction_case_5_prosodic_question_vs_period() {
         "ProsodyTracker must detect RisingIntonation from rising pitch sweep"
     );
 
-    let mut trigger_rise = ProsodicPunctuationTrigger::new("clean");
+    let mut trigger_rise = ProsodicPunctuationTrigger::new();
     trigger_rise.feed_event(ProsodicEvent::RisingIntonation);
     // Pause >= 250 ms triggers question mark
     let action_rise = trigger_rise.feed_pause(Duration::from_millis(300));
@@ -1149,12 +1149,12 @@ fn test_five_friction_points_end_to_end_parity() {
     );
 
     // Case 5: Prosodic question vs period
-    let mut trigger_period = ProsodicPunctuationTrigger::new("clean");
+    let mut trigger_period = ProsodicPunctuationTrigger::new();
     trigger_period.feed_event(ProsodicEvent::FallingIntonation);
     let action_dot = trigger_period.feed_pause(Duration::from_millis(400));
     assert_eq!(action_dot.map(|a| a.mark), Some('.'));
 
-    let mut trigger_q = ProsodicPunctuationTrigger::new("clean");
+    let mut trigger_q = ProsodicPunctuationTrigger::new();
     trigger_q.feed_event(ProsodicEvent::RisingIntonation);
     let action_q = trigger_q.feed_pause(Duration::from_millis(300));
     assert_eq!(action_q.map(|a| a.mark), Some('?'));

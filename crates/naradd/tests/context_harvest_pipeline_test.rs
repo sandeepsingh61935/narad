@@ -270,9 +270,8 @@ fn commit_applies_surrounding_format_after_period_space() {
 }
 
 #[tokio::test]
-async fn commit_clause_uses_surrounding_format_when_plain() {
-    let mut cfg = NaradConfig::default();
-    cfg.general.active_mode = "plain".into();
+async fn commit_clause_uses_surrounding_format_after_period() {
+    let cfg = NaradConfig::default();
     let (_dir, pipe) = test_pipe(cfg);
     pipe.force_listening_for_test();
 
@@ -283,10 +282,9 @@ async fn commit_clause_uses_surrounding_format_when_plain() {
         .commit_clause("we should follow up")
         .await
         .expect("commit");
-    // clausal_commits stores cleanup text (plain = unchanged); IBus buffer is formatted.
-    assert_eq!(raw, "we should follow up");
+    assert_eq!(raw, "We should follow up.");
     assert_eq!(
         pipe.ibus_engine_state().committed_buffer,
-        vec!["We should follow up".to_string()]
+        vec!["We should follow up.".to_string()]
     );
 }

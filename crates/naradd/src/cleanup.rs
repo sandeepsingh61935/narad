@@ -235,14 +235,14 @@ impl GroundingGuard {
     }
 }
 
-/// Applies mode cleanup heuristics and validates with default GroundingGuard.
-pub fn apply_cleanup(raw: &str, mode: &str) -> CleanupResult {
+/// Applies cleanup heuristics and validates with the default GroundingGuard.
+pub fn apply_cleanup(raw: &str) -> CleanupResult {
     let guard = GroundingGuard::default();
-    apply_cleanup_with_guard(raw, mode, &guard)
+    apply_cleanup_with_guard(raw, &guard)
 }
 
-/// Applies mode cleanup heuristics and validates with the provided GroundingGuard.
-pub fn apply_cleanup_with_guard(raw: &str, mode: &str, guard: &GroundingGuard) -> CleanupResult {
+/// Applies cleanup heuristics and validates with the provided GroundingGuard.
+pub fn apply_cleanup_with_guard(raw: &str, guard: &GroundingGuard) -> CleanupResult {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return CleanupResult {
@@ -252,30 +252,8 @@ pub fn apply_cleanup_with_guard(raw: &str, mode: &str, guard: &GroundingGuard) -
         };
     }
 
-    if mode.eq_ignore_ascii_case("plain") {
-        return CleanupResult {
-            text: raw.to_string(),
-            flagged: false,
-            applied: false,
-        };
-    }
-
-    if mode.eq_ignore_ascii_case("code") {
-        return CleanupResult {
-            text: prune_speech_repairs(raw),
-            flagged: false,
-            applied: false,
-        };
-    }
-
-    let cleaned = match mode.to_ascii_lowercase().as_str() {
-        "clean" => clean_text(trimmed),
-        "bullet" | "notes" => bullet_text(trimmed),
-        "email" => email_text(trimmed),
-        _ => clean_text(trimmed),
-    };
-
-    guard.validate(raw, &cleaned, mode)
+    let cleaned = clean_text(trimmed);
+    guard.validate(raw, &cleaned, "clean")
 }
 
 /// Applies default GroundingGuard validation to candidate text.
@@ -949,63 +927,6 @@ pub fn email_text(raw: &str) -> String {
     }
 }
 
-/// Extracts spoken mode prefix from raw speech text (FR-ACT-5).
-///
-/// Recognizes prefixes case-insensitively:
-/// - `"plain:"` / `"plain "`
-/// - `"clean:"` / `"clean "`
-/// - `"email:"` / `"email "`
-/// - `"bullet:"` / `"bullet "` / `"bullet list:"` / `"bullet points:"`
-/// - `"code:"` / `"code "`
-///
-/// Returns `Some((mode_name, remainder))` where `remainder` has leading/trailing
-/// punctuation and whitespace trimmed, and `mode_name` is `"plain"`, `"clean"`,
-/// `"email"`, `"bullet"`, or `"code"`.
-/// Returns `None` if no recognized prefix matches.
-pub fn extract_spoken_mode_prefix(text: &str) -> Option<(&'static str, &str)> {
-    let trimmed_start = text.trim_start();
-    let lower = trimmed_start.to_ascii_lowercase();
-
-    const PREFIX_TABLE: &[(&str, &str)] = &[
-        ("bullet points:", "bullet"),
-        ("bullet points ", "bullet"),
-        ("bullet list:", "bullet"),
-        ("bullet list ", "bullet"),
-        ("bullet:", "bullet"),
-        ("bullet ", "bullet"),
-        ("plain:", "plain"),
-        ("plain ", "plain"),
-        ("clean:", "clean"),
-        ("clean ", "clean"),
-        ("email:", "email"),
-        ("email ", "email"),
-        ("code:", "code"),
-        ("code ", "code"),
-    ];
-
-    for &(prefix, mode) in PREFIX_TABLE {
-        if lower.starts_with(prefix) {
-            let rem = &trimmed_start[prefix.len()..];
-            let trimmed_start_rem = rem.trim_start_matches(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, ':' | ',' | ';' | '-' | '.' | '!' | '?' | '•' | '—' | '–')
-            });
-            let trimmed_rem = if mode == "code" {
-                trimmed_start_rem.trim_end_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | ',' | '-' | '.' | '!' | '?')
-                })
-            } else {
-                trimmed_start_rem.trim_end_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | ',' | ';' | '-' | '.' | '!' | '?')
-                })
-            };
-            return Some((mode, trimmed_rem));
-        }
-    }
-
-    None
-}
-
 const CONTRACTIONS: &[(&str, &str)] = &[
     ("aren't", "are not"),
     ("can't", "cannot"),
@@ -1317,88 +1238,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_mode_leaves_text_untouched() {
-        let raw = "um I think basically we should test this";
-        let res = apply_cleanup(raw, "plain");
-        assert_eq!(res.text, raw);
-        assert!(!res.applied);
-        assert!(!res.flagged);
-
-        let res_upper = apply_cleanup(raw, "Plain");
-        assert_eq!(res_upper.text, raw);
-        assert!(!res_upper.applied);
-        assert!(!res_upper.flagged);
-    }
-
-    #[test]
-    fn code_mode_leaves_text_untouched() {
-        let raw = "camel case user name period fn test() {}";
-        let res = apply_cleanup(raw, "code");
-        assert_eq!(res.text, raw);
-        assert!(!res.applied);
-        assert!(!res.flagged);
-
-        let res_upper = apply_cleanup(raw, "Code");
-        assert_eq!(res_upper.text, raw);
-        assert!(!res_upper.applied);
-        assert!(!res_upper.flagged);
-    }
-
-    #[test]
-    fn plain_leaves_verbatim_and_code_mode_prunes_speech_repairs() {
-        let raw = "meet at four no wait five pm";
-        let res = apply_cleanup(raw, "plain");
-        assert_eq!(res.text, "meet at four no wait five pm");
-        assert!(!res.applied);
-        assert!(!res.flagged);
-
-        let res_code = apply_cleanup(raw, "code");
-        assert_eq!(res_code.text, "meet at five pm");
-        assert!(!res_code.applied);
-        assert!(!res_code.flagged);
-    }
-
-    #[test]
-    fn clean_mode_removes_fillers_and_passes_guard() {
+    fn cleanup_always_cleans_fillers_repairs_and_passes_guard() {
         let raw = "um I think we should uh go to the office you know basically";
-        let res = apply_cleanup(raw, "clean");
+        let res = apply_cleanup(raw);
         assert_eq!(res.text, "I think we should go to the office.");
         assert!(res.applied);
         assert!(!res.flagged);
 
         let raw_rep = "we we need to um talk";
-        let res_rep = apply_cleanup(raw_rep, "clean");
+        let res_rep = apply_cleanup(raw_rep);
         assert_eq!(res_rep.text, "We need to talk.");
         assert!(res_rep.applied);
         assert!(!res_rep.flagged);
 
         let raw_hesitation = "Mm. I still I still agree. Mm-hmm.";
-        let res_plain = apply_cleanup(raw_hesitation, "plain");
-        assert_eq!(res_plain.text, raw_hesitation);
-        let res_clean = apply_cleanup(raw_hesitation, "clean");
+        let res_clean = apply_cleanup(raw_hesitation);
         assert_eq!(res_clean.text, "I still agree.");
     }
 
     #[test]
-    fn bullet_mode_structures_sentences_into_bullets_and_passes_guard() {
-        let raw = "Review the PR. Test the daemon. Deploy to staging.";
-        let res = apply_cleanup(raw, "bullet");
-        assert_eq!(
-            res.text,
-            "• Review the PR.\n• Test the daemon.\n• Deploy to staging."
-        );
-        assert!(res.applied);
-        assert!(!res.flagged);
-    }
-
-    #[test]
-    fn email_mode_structures_text_into_email_and_passes_guard() {
-        let raw = "The meeting is rescheduled to tomorrow at two.";
-        let res = apply_cleanup(raw, "email");
-        assert_eq!(
-            res.text,
-            "Hi,\n\nThe meeting is rescheduled to tomorrow at two.\n\nBest,\nSender"
-        );
+    fn cleanup_preserves_normalized_currency_without_email_wrapper() {
+        let res = apply_cleanup("email: send $25 tomorrow");
+        assert_eq!(res.text, "Email: send $25 tomorrow.");
         assert!(res.applied);
         assert!(!res.flagged);
     }
@@ -1452,12 +1313,12 @@ mod tests {
 
     #[test]
     fn empty_input_returns_untouched() {
-        let res = apply_cleanup("", "clean");
+        let res = apply_cleanup("");
         assert_eq!(res.text, "");
         assert!(!res.applied);
         assert!(!res.flagged);
 
-        let res_ws = apply_cleanup("   \n\t", "email");
+        let res_ws = apply_cleanup("   \n\t");
         assert_eq!(res_ws.text, "   \n\t");
         assert!(!res_ws.applied);
         assert!(!res_ws.flagged);
@@ -1586,89 +1447,6 @@ mod tests {
         let with_greeting = "Hi team,\n\nThe report is ready.\n\nSincerely,\nAlice Smith";
         let res_with_greeting = email_text(with_greeting);
         assert_eq!(res_with_greeting, "Hi team,\n\nThe report is ready.\n\nSincerely,\nAlice Smith");
-    }
-
-    #[test]
-    fn extract_spoken_mode_prefix_recognizes_all_modes_and_variations() {
-        assert_eq!(
-            extract_spoken_mode_prefix("plain: hello world"),
-            Some(("plain", "hello world"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("plain hello world"),
-            Some(("plain", "hello world"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("clean: don't do that"),
-            Some(("clean", "don't do that"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("clean don't do that"),
-            Some(("clean", "don't do that"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("email: meeting at two"),
-            Some(("email", "meeting at two"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("email meeting at two"),
-            Some(("email", "meeting at two"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet: review the pr"),
-            Some(("bullet", "review the pr"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet review the pr"),
-            Some(("bullet", "review the pr"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet list: step one"),
-            Some(("bullet", "step one"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet list step one"),
-            Some(("bullet", "step one"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet points: item a"),
-            Some(("bullet", "item a"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("bullet points item a"),
-            Some(("bullet", "item a"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("code: fn main() {}"),
-            Some(("code", "fn main() {}"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("code fn main() {}"),
-            Some(("code", "fn main() {}"))
-        );
-    }
-
-    #[test]
-    fn extract_spoken_mode_prefix_case_insensitivity_and_punctuation_trimming() {
-        assert_eq!(
-            extract_spoken_mode_prefix("EMAIL: Hello world"),
-            Some(("email", "Hello world"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("Bullet List: Alpha"),
-            Some(("bullet", "Alpha"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("email: - hello world."),
-            Some(("email", "hello world"))
-        );
-        assert_eq!(
-            extract_spoken_mode_prefix("  clean:  , don't do that!  "),
-            Some(("clean", "don't do that"))
-        );
-        assert_eq!(extract_spoken_mode_prefix("just normal dictation"), None);
-        assert_eq!(extract_spoken_mode_prefix("plaintext without space"), None);
-        assert_eq!(extract_spoken_mode_prefix("emailing someone"), None);
     }
 
     #[test]
@@ -1809,14 +1587,6 @@ mod tests {
     }
 
     #[test]
-    fn code_spoken_prefix_preserves_trailing_semicolon() {
-        assert_eq!(
-            extract_spoken_mode_prefix("code: let x = 42;"),
-            Some(("code", "let x = 42;"))
-        );
-    }
-
-    #[test]
     fn test_prune_speech_repairs_single_words() {
         assert_eq!(prune_speech_repairs("meet at four no wait five pm"), "meet at five pm");
         assert_eq!(prune_speech_repairs("meet at four wait no five pm"), "meet at five pm");
@@ -1874,13 +1644,13 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_mode_applies_speech_repair_pruning() {
-        let res = apply_cleanup("meet at four no wait five pm", "clean");
+    fn test_clean_applies_speech_repair_pruning() {
+        let res = apply_cleanup("meet at four no wait five pm");
         assert_eq!(res.text, "Meet at five pm.");
         assert!(res.applied);
         assert!(!res.flagged);
 
-        let res_phrase = apply_cleanup("twenty three no wait twenty four", "clean");
+        let res_phrase = apply_cleanup("twenty three no wait twenty four");
         assert_eq!(res_phrase.text, "Twenty four.");
         assert!(res_phrase.applied);
         assert!(!res_phrase.flagged);

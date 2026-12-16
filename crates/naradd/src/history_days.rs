@@ -92,14 +92,12 @@ pub(crate) struct PreparedHistory {
 pub(crate) fn history_filter(
     from_day: &str,
     to_day: &str,
-    mode: &str,
     app_id: &str,
     src_lang: &str,
 ) -> Result<PreparedHistory, String> {
     let from = parse_day(from_day)?;
     let to = parse_day(to_day)?;
     let filter = narad_core::store::HistoryFilter {
-        mode: mode.trim().to_string(),
         app_id: app_id.trim().to_string(),
         src_lang: src_lang.trim().to_string(),
         ..narad_core::store::HistoryFilter::default()
@@ -213,7 +211,7 @@ pub(crate) fn stats_bounds(range: &str) -> Result<StatsBounds, String> {
     let (from_day, to_day) = stats_days(range, today)?;
     let from_day = format_civil(from_day);
     let to_day = format_civil(to_day);
-    let prepared = history_filter(&from_day, &to_day, "", "", "")?;
+    let prepared = history_filter(&from_day, &to_day, "", "")?;
     match (prepared.filter.from_ms, prepared.filter.to_ms) {
         (Some(from_ms), Some(to_ms)) => Ok(StatsBounds {
             from_ms,
@@ -309,14 +307,12 @@ fn local_today() -> Result<Civil, String> {
 pub(crate) fn history_filter_at_offset(
     from_day: &str,
     to_day: &str,
-    mode: &str,
     app_id: &str,
     src_lang: &str,
     offset_secs: i32,
 ) -> Result<PreparedHistory, String> {
     let window = history_day_window_with_offset(from_day, to_day, offset_secs)?;
     let mut filter = narad_core::store::HistoryFilter {
-        mode: mode.trim().to_string(),
         app_id: app_id.trim().to_string(),
         src_lang: src_lang.trim().to_string(),
         ..narad_core::store::HistoryFilter::default()
@@ -417,19 +413,18 @@ mod tests {
     #[test]
     fn history_args_trim_and_a_reversed_range_matches_nothing() {
         let prepared =
-            history_filter_at_offset("1970-01-02", "1970-01-02", " email ", "  ", " en ", 0)
+            history_filter_at_offset("1970-01-02", "1970-01-02", "  ", " en ", 0)
                 .expect("prepared");
         assert!(!prepared.match_none);
-        assert_eq!(prepared.filter.mode, "email");
         assert_eq!(prepared.filter.app_id, "");
         assert_eq!(prepared.filter.src_lang, "en");
         assert_eq!(prepared.filter.from_ms, Some(86_400_000));
         assert_eq!(prepared.filter.to_ms, Some(172_800_000));
 
         let reversed =
-            history_filter_at_offset("1970-01-03", "1970-01-02", "", "", "", 0).expect("reversed");
+            history_filter_at_offset("1970-01-03", "1970-01-02", "", "", 0).expect("reversed");
         assert!(reversed.match_none);
-        assert!(history_filter_at_offset("1970-13-01", "", "email", "", "", 0).is_err());
+        assert!(history_filter_at_offset("1970-13-01", "", "", "", 0).is_err());
     }
 
     #[test]
@@ -450,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_local_day_spans_twenty_four_hours() {
-        let prepared = history_filter("1970-01-02", "1970-01-02", "", "", "").expect("local");
+        let prepared = history_filter("1970-01-02", "1970-01-02", "", "").expect("local");
         let from = prepared.filter.from_ms.expect("from");
         let to = prepared.filter.to_ms.expect("to");
         assert_eq!(to - from, 86_400_000);

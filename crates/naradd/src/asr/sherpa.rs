@@ -342,7 +342,7 @@ impl SherpaStream {
             recognizer,
             stream,
             context_trie: None,
-            prosody_trigger: ProsodicPunctuationTrigger::new("plain"),
+            prosody_trigger: ProsodicPunctuationTrigger::new(),
             prosody_mark: None,
             trie_state: 0,
         }
@@ -359,7 +359,7 @@ impl SherpaStream {
             recognizer,
             stream,
             context_trie: Some(trie),
-            prosody_trigger: ProsodicPunctuationTrigger::new("plain"),
+            prosody_trigger: ProsodicPunctuationTrigger::new(),
             prosody_mark: None,
             trie_state: 0,
         }
@@ -374,11 +374,6 @@ impl SherpaStream {
     #[allow(dead_code)]
     pub fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>> {
         self.context_trie.as_ref()
-    }
-
-    /// Set dictation mode (e.g. "plain", "code") on the prosody trigger.
-    pub fn set_mode(&mut self, mode: &str) {
-        self.prosody_trigger.set_mode(mode);
     }
 
     /// Feed a prosodic event to this stream's trigger.
@@ -474,10 +469,6 @@ impl StreamingSession for SherpaStream {
 
     fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>> {
         SherpaStream::context_trie(self)
-    }
-
-    fn set_mode(&mut self, mode: &str) {
-        SherpaStream::set_mode(self, mode);
     }
 
     fn feed_prosodic_event(&mut self, event: ProsodicEvent) -> Option<ProsodicPunctuationAction> {

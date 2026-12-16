@@ -22,7 +22,6 @@ pub const DEFAULT_EXTENSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ExtensionContext {
     pub raw_text: String,
     pub clauses: Vec<String>,
-    pub utterance_mode: String,
     pub extension_id: Option<String>,
     pub focused_app: Option<String>,
     pub surrounding_text: Option<String>,
@@ -403,7 +402,6 @@ mod tests {
         ExtensionContext {
             raw_text: "create table users".into(),
             clauses: vec!["create table users".into()],
-            utterance_mode: "plain".into(),
             extension_id: ext_id.map(str::to_string),
             focused_app: Some("antigravity".into()),
             surrounding_text: None,

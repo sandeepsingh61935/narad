@@ -295,7 +295,7 @@ pub fn run_heuristic_pipeline(raw: &str, mode: &str) -> (String, bool) {
     }
 
     let joined = transformed_tokens.join(" ");
-    let cleanup_res = apply_cleanup(&joined, mode);
+    let cleanup_res = apply_cleanup(&joined);
 
     (cleanup_res.text, cleanup_res.flagged)
 }

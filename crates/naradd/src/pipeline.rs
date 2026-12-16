@@ -67,9 +67,6 @@ enum UndoTarget {
 
 struct SessionRuntime {
     dbus_state: String,
-    mode: String,
-    /// User manually called set_mode during the current focus context (FR-CTX-2).
-    manual_mode_override: bool,
     paused: bool,
     hud_visible: bool,
     /// Active speech model identifier (FR-MDL-10).
@@ -84,8 +81,6 @@ struct SessionRuntime {
     hold_epoch: u64,
     /// Cancel flag observed by the processing task.
     cancel: Arc<AtomicBool>,
-    /// Mode captured when this recording started. Menu changes apply next time.
-    utterance_mode: String,
     /// Latest app id from `ReportFocus`. Empty or never reported is `None`.
     focused_app: Option<String>,
     /// Focused app when this recording started. Written to history `app_id` (FR-CTX-1).
@@ -313,9 +308,6 @@ impl PipelineHandle {
                 config: config.clone(),
                 state: Mutex::new(SessionRuntime {
                     dbus_state: SessionState::IDLE.to_string(),
-                    mode: config.general.active_mode.clone(),
-                    manual_mode_override: false,
-                    utterance_mode: config.general.active_mode.clone(),
                     paused: false,
                     hud_visible: true,
                     active_model: effective_active_model,
@@ -438,23 +430,13 @@ impl PipelineHandle {
         f(&mut store)
     }
 
-    pub fn snapshot_props(&self) -> Result<(String, String, bool, bool), String> {
+    pub fn snapshot_props(&self) -> Result<(String, bool, bool), String> {
         let st = self
             .inner
             .state
             .lock()
             .map_err(|e| format!("state lock: {e}"))?;
-        let active_mode = if st.dbus_state == SessionState::LISTENING || st.dbus_state == SessionState::PROCESSING {
-            st.utterance_mode.clone()
-        } else {
-            st.mode.clone()
-        };
-        Ok((
-            st.dbus_state.clone(),
-            active_mode,
-            st.paused,
-            st.hud_visible,
-        ))
+        Ok((st.dbus_state.clone(), st.paused, st.hud_visible))
     }
 
     pub fn set_hud_visible(&self, visible: bool) -> Result<(), String> {
@@ -813,24 +795,7 @@ impl PipelineHandle {
         Ok((decode_ms, rtf))
     }
 
-    /// Session mode for the next utterance. An in-progress `utterance_mode` stays
-    /// as copied at listen start. Does not rewrite `config.toml`.
-    pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        let mode = mode.trim();
-        if !matches!(mode, "plain" | "clean" | "email" | "bullet" | "code" | "selection") {
-            return Err(format!("unknown mode: {mode}"));
-        }
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .map_err(|e| format!("state lock: {e}"))?;
-        st.mode = mode.to_string();
-        st.manual_mode_override = true;
-        Ok(())
-    }
-
-    /// Cache the focused app id and switch mode to matching profile (FR-CTX-2).
+    /// Cache the focused app id for history and terminal paste-shortcut detection (FR-CTX-1/2).
     /// Empty string clears it (`None`).
     pub fn report_focus(&self, app_id: &str) -> Result<(), String> {
         let mut focus_changed_while_listening = false;
@@ -844,16 +809,6 @@ impl PipelineHandle {
             if norm != st.focused_app {
                 if st.dbus_state == SessionState::LISTENING {
                     focus_changed_while_listening = true;
-                }
-                st.manual_mode_override = false;
-                if let Some(app) = norm.as_deref() {
-                    if let Some(prof) = self.inner.config.find_profile(app) {
-                        st.mode = prof.mode.clone();
-                    } else {
-                        st.mode = self.inner.config.general.active_mode.clone();
-                    }
-                } else {
-                    st.mode = self.inner.config.general.active_mode.clone();
                 }
                 st.focused_app = norm;
             }
@@ -1135,14 +1090,7 @@ impl PipelineHandle {
 
     /// Clean and record a finalized clause in session ledger without re-emitting already-typed text.
     fn record_cleaned_clause(&self, clause_raw: &str) -> Option<(String, bool)> {
-        let mode = self
-            .inner
-            .state
-            .lock()
-            .ok()
-            .map(|st| st.utterance_mode.clone())
-            .unwrap_or_else(|| "plain".into());
-        let cleanup_res = self.accepted_transcript(clause_raw, &mode)?;
+        let cleanup_res = self.accepted_transcript(clause_raw)?;
         let raw_clean = cleanup_res.text.trim().to_string();
         if raw_clean.is_empty() {
             return None;
@@ -1514,8 +1462,8 @@ impl PipelineHandle {
         self.inner.transcribing.load(Ordering::SeqCst)
     }
 
-    pub fn request_start(&self, mode: Option<String>) {
-        self.spawn_listen(mode, ListenTrigger::Open);
+    pub fn request_start(&self) {
+        self.spawn_listen(ListenTrigger::Open);
     }
 
     /// Feed audio stream in idle for wake word detection (FR-ACT-6).
@@ -1523,7 +1471,7 @@ impl PipelineHandle {
     /// If wake word detection is disabled or the session is not idle, returns `None`.
     /// When the configured wake phrase is spotted in idle audio:
     /// - Logs `wake word detected, starting dictation hands-free`
-    /// - Automatically starts dictation session in current mode
+    /// - Automatically starts dictation session
     /// - Returns `Some(WakeWordDetection)`
     pub fn feed_idle_pcm(
         &self,
@@ -1534,13 +1482,12 @@ impl PipelineHandle {
             return None;
         }
 
-        let mode = {
+        {
             let st = self.inner.state.lock().ok()?;
             if st.dbus_state != SessionState::IDLE {
                 return None;
             }
-            st.mode.clone()
-        };
+        }
 
         let mut spotter_guard = self.inner.wake_spotter.lock().ok()?;
         let spotter = spotter_guard.as_mut()?;
@@ -1553,7 +1500,7 @@ impl PipelineHandle {
             "wake word detected, starting dictation hands-free"
         );
 
-        self.request_start(Some(mode));
+        self.request_start();
 
         Some(detection)
     }
@@ -1671,7 +1618,7 @@ impl PipelineHandle {
     /// Hotkey press. Silence stop stays off until the release is a tap (or this was a HUD/open start).
     pub fn request_hotkey_press(&self) {
         let epoch = self.inner.state.lock().map(|st| st.hold_epoch).unwrap_or(0);
-        self.spawn_listen(None, ListenTrigger::Hotkey { epoch });
+        self.spawn_listen(ListenTrigger::Hotkey { epoch });
     }
 
     /// Dictate key released before the hold threshold. Listening continues; silence stop may run.
@@ -1682,10 +1629,10 @@ impl PipelineHandle {
         }
     }
 
-    fn spawn_listen(&self, mode: Option<String>, trigger: ListenTrigger) {
+    fn spawn_listen(&self, trigger: ListenTrigger) {
         let handle = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle.begin_listen(mode, trigger).await {
+            if let Err(err) = handle.begin_listen(trigger).await {
                 handle.clear_hold_gate();
                 warn!(error = %err, "begin_listen failed");
                 handle.set_state(SessionState::ERROR).await;
@@ -1722,15 +1669,15 @@ impl PipelineHandle {
         self.request_cancel();
     }
 
-    pub fn request_toggle(&self, mode: Option<String>) {
+    pub fn request_toggle(&self) {
         if self.is_listening() {
             self.request_stop();
         } else {
-            self.request_start(mode);
+            self.request_start();
         }
     }
 
-    /// Selection command mode (FR-INS-6). Captures primary selection and listens for instruction.
+    /// Selection command (FR-INS-6). Captures primary selection and listens for instruction.
     pub fn request_selection_command(&self) {
         let selection = insert::read_primary_selection();
         match selection {
@@ -1746,16 +1693,12 @@ impl PipelineHandle {
                 if let Ok(mut st) = self.inner.state.lock() {
                     st.selection_context = Some(text);
                 }
-                self.spawn_listen(Some("selection".to_string()), ListenTrigger::Open);
+                self.spawn_listen(ListenTrigger::Open);
             }
         }
     }
 
-    async fn begin_listen(
-        &self,
-        mode: Option<String>,
-        trigger: ListenTrigger,
-    ) -> Result<(), String> {
+    async fn begin_listen(&self, trigger: ListenTrigger) -> Result<(), String> {
         if self.inner.transcribing.load(Ordering::SeqCst) {
             return Err("transcription in progress".into());
         }
@@ -1777,18 +1720,6 @@ impl PipelineHandle {
             }
             if let Ok(mut ag) = self.inner.agreement.lock() {
                 ag.reset_session();
-            }
-            if let Some(m) = mode {
-                if !m.is_empty() {
-                    if m == "selection" {
-                        st.utterance_mode = m;
-                    } else {
-                        st.mode = m;
-                        st.utterance_mode = st.mode.clone();
-                    }
-                }
-            } else {
-                st.utterance_mode = st.mode.clone();
             }
             st.cancel.store(false, Ordering::SeqCst);
             self.inner.stream_reset_requested.store(false, Ordering::SeqCst);
@@ -2101,15 +2032,6 @@ impl PipelineHandle {
             let live_streaming =
                 handle.inner.config.audio.delivery_mode == DictationDeliveryMode::StreamingLive;
             let fallback_strategy = handle.inner.config.audio.fallback_typing_strategy;
-
-            let initial_mode = handle
-                .inner
-                .state
-                .lock()
-                .ok()
-                .map(|st| st.utterance_mode.clone())
-                .unwrap_or_else(|| "plain".into());
-            stream.set_mode(&initial_mode);
 
             let initial_app = handle
                 .inner
@@ -2566,7 +2488,7 @@ impl PipelineHandle {
             }
         }
 
-        let (capture, started, mode, cancel_flag, selection_context) = {
+        let (capture, started, cancel_flag, selection_context) = {
             let mut st = self
                 .inner
                 .state
@@ -2581,13 +2503,7 @@ impl PipelineHandle {
             let selection_context = st.selection_context.take();
             st.awaiting_hold_release = false;
             st.dbus_state = SessionState::PROCESSING.to_string();
-            (
-                capture,
-                started,
-                st.utterance_mode.clone(),
-                st.cancel.clone(),
-                selection_context,
-            )
+            (capture, started, st.cancel.clone(), selection_context)
         };
 
         audio::play_cue("stop", self.inner.config.audio.sounds_enabled);
@@ -2746,7 +2662,6 @@ impl PipelineHandle {
             let ext_ctx = ExtensionContext {
                 raw_text: raw_joined.clone(),
                 clauses: clausal_commits,
-                utterance_mode: mode.clone(),
                 extension_id: self.active_extension(),
                 focused_app: focused_app_now,
                 surrounding_text: surrounding_now,
@@ -2831,7 +2746,7 @@ impl PipelineHandle {
             let history_id = self.record_entry(
                 kind,
                 duration_ms,
-                mode.clone(),
+                "clean".into(),
                 effective_model_id,
                 ext_res.raw_text,
                 ext_res.final_text,
@@ -2986,12 +2901,7 @@ impl PipelineHandle {
         }
 
         let had_selection = selection_context.is_some();
-        let (effective_mode, raw_text_for_history) = match crate::cleanup::extract_spoken_mode_prefix(&text) {
-            Some((spoken_mode, _)) => (spoken_mode.to_string(), text.clone()),
-            None => (mode.clone(), text.clone()),
-        };
-
-        let Some(cleanup_res) = self.accepted_transcript_with_selection(&text, &mode, selection_context) else {
+        let Some(cleanup_res) = self.accepted_transcript_with_selection(&text, selection_context) else {
             info!(raw = %text, "hallucination filter dropped output");
             self.inner.processing.store(false, Ordering::SeqCst);
             self.set_state(SessionState::IDLE).await;
@@ -3010,9 +2920,9 @@ impl PipelineHandle {
         let history_id = self.record_entry(
             kind,
             duration_ms,
-            effective_mode,
+            "clean".into(),
             effective_model_id,
-            raw_text_for_history,
+            text,
             cleanup_res.text,
             cleanup_res.flagged,
             outcome,
@@ -3038,21 +2948,20 @@ impl PipelineHandle {
         Ok(())
     }
 
-    /// Hallucination filter, commands, replacements, vocabulary, and mode cleanup (FR-TXT-1..4, 6..8, FR-ACT-5, FR-INS-6).
-    fn accepted_transcript(&self, raw: &str, mode: &str) -> Option<crate::cleanup::CleanupResult> {
+    /// Hallucination filter, commands, replacements, vocabulary, ITN, and cleanup (FR-TXT-1..4, 6..13, FR-INS-6).
+    fn accepted_transcript(&self, raw: &str) -> Option<crate::cleanup::CleanupResult> {
         let selection_ctx = self
             .inner
             .state
             .lock()
             .ok()
             .and_then(|mut st| st.selection_context.take());
-        self.accepted_transcript_with_selection(raw, mode, selection_ctx)
+        self.accepted_transcript_with_selection(raw, selection_ctx)
     }
 
     fn accepted_transcript_with_selection(
         &self,
         raw: &str,
-        mode: &str,
         selection_ctx: Option<String>,
     ) -> Option<crate::cleanup::CleanupResult> {
         let stripped_phantoms = asr::strip_trailing_noise_phantoms(raw);
@@ -3061,16 +2970,8 @@ impl PipelineHandle {
             return None;
         }
 
-        let (effective_mode, effective_raw) = match crate::cleanup::extract_spoken_mode_prefix(raw) {
-            Some((spoken_mode, stripped)) => {
-                info!(spoken_mode, original_mode = mode, "spoken mode prefix matched");
-                (spoken_mode, stripped)
-            }
-            None => (mode, raw),
-        };
-
         if let Some(selected) = selection_ctx {
-            let final_text = crate::cleanup::apply_selection_command(&selected, effective_raw);
+            let final_text = crate::cleanup::apply_selection_command(&selected, raw);
             return Some(crate::cleanup::CleanupResult {
                 text: final_text,
                 flagged: false,
@@ -3080,39 +2981,28 @@ impl PipelineHandle {
 
         let replacements = phrase_table(&self.inner.config.replacements);
         let vocabulary = phrase_table(&self.inner.config.vocabulary);
-        let enable_itn = !effective_mode.eq_ignore_ascii_case("plain")
-            && !effective_mode.eq_ignore_ascii_case("code");
         let pre_cleanup = crate::text::apply_commands_replacements_vocab_and_itn(
-            effective_raw,
+            raw,
             &replacements,
             &vocabulary,
-            enable_itn,
+            true,
         );
-        let mut cleanup_res = crate::cleanup::apply_cleanup(&pre_cleanup, effective_mode);
-        if effective_mode.eq_ignore_ascii_case("code") {
-            cleanup_res.text = crate::text::format_mode_punctuation(&cleanup_res.text, effective_mode);
-        }
-        Some(cleanup_res)
+        Some(crate::cleanup::apply_cleanup(&pre_cleanup))
     }
 
     /// Finishes transcript processing without audio recording (used in tests and commands).
     pub async fn finish_transcript(&self, raw: &str) -> Result<Option<i64>, String> {
-        let (mode, selection_context) = {
+        let selection_context = {
             let mut st = self
                 .inner
                 .state
                 .lock()
                 .map_err(|e| format!("state lock: {e}"))?;
-            let sel = st.selection_context.take();
-            (st.mode.clone(), sel)
+            st.selection_context.take()
         };
         let had_selection = selection_context.is_some();
-        let (effective_mode, raw_text_for_history) = match crate::cleanup::extract_spoken_mode_prefix(raw) {
-            Some((spoken_mode, _)) => (spoken_mode.to_string(), raw.to_string()),
-            None => (mode.clone(), raw.to_string()),
-        };
 
-        let Some(cleanup_res) = self.accepted_transcript_with_selection(raw, &mode, selection_context) else {
+        let Some(cleanup_res) = self.accepted_transcript_with_selection(raw, selection_context) else {
             self.set_state(SessionState::IDLE).await;
             return Ok(None);
         };
@@ -3129,9 +3019,9 @@ impl PipelineHandle {
         let history_id = self.record_entry(
             kind,
             100,
-            effective_mode,
+            "clean".into(),
             "test".into(),
-            raw_text_for_history,
+            raw.to_string(),
             cleanup_res.text,
             cleanup_res.flagged,
             outcome,
@@ -3585,17 +3475,14 @@ impl PipelineHandle {
 
     /// Transcribe one file into a `kind=file` row. Does not paste or copy.
     ///
-    /// Empty `mode` is the session mode at the start of this call. A non-empty
-    /// trimmed `dst_lang` is refused. `EntryAdded` is emitted by the D-Bus method.
-    pub fn transcribe(&self, path: &str, mode: &str, dst_lang: &str) -> Result<i64, String> {
+    /// A non-empty trimmed `dst_lang` is refused. `EntryAdded` is emitted by the D-Bus method.
+    pub fn transcribe(&self, path: &str, dst_lang: &str) -> Result<i64, String> {
         if self.inner.transcribing.load(Ordering::SeqCst) {
             return Err("transcription in progress".into());
         }
         if !dst_lang.trim().is_empty() {
             return Err("translation is a Phase 3 feature".into());
         }
-        let session = self.snapshot_props()?.1;
-        let mode = resolved_mode(mode, &session)?;
         let path = std::path::Path::new(path);
         if !path.is_file() {
             return Err("no file".into());
@@ -3604,10 +3491,10 @@ impl PipelineHandle {
         let model_id = self.loaded_model_id()?;
         let samples = crate::retained::load_pcm_f32(path)?;
         let raw = self.transcribe_loaded(&model_id, &samples)?;
-        let Some(cleanup_res) = self.accepted_transcript(&raw, &mode) else {
+        let Some(cleanup_res) = self.accepted_transcript(&raw) else {
             return Err("hallucination filter dropped output".into());
         };
-        self.store_file_row(&mode, &model_id, &raw, &cleanup_res.text, cleanup_res.flagged, &samples)
+        self.store_file_row("clean", &model_id, &raw, &cleanup_res.text, cleanup_res.flagged, &samples)
     }
 
     fn begin_file_transcription(&self) -> Result<FileTranscription, String> {
@@ -3739,7 +3626,7 @@ impl PipelineHandle {
     /// write a WAV, and is allowed while history is paused.
     ///
     /// `EntryAdded` is emitted by the D-Bus method after this returns an id.
-    pub fn retranscribe(&self, id: i64, mode: &str, model_id: &str) -> Result<i64, String> {
+    pub fn retranscribe(&self, id: i64, model_id: &str) -> Result<i64, String> {
         let source = self.with_store(|store| {
             store
                 .get(id)
@@ -3753,15 +3640,15 @@ impl PipelineHandle {
             },
             None => return Err("no audio".into()),
         };
-        if repeats_source_mode_and_model(&source.mode, &source.asr_model, mode, model_id) {
-            return Err("same mode and model".into());
+        if repeats_source_model(&source.asr_model, model_id) {
+            return Err("same model".into());
         }
         self.require_loaded_model(model_id)?;
         let pcm = crate::retained::decode_pcm16_wav(&bytes)
             .map_err(|_| "wav is not pcm16 16 khz mono".to_string())?;
         let samples = crate::retained::pcm16_to_f32(&pcm);
         let raw = self.transcribe_loaded(model_id, &samples)?;
-        let Some(cleanup_res) = self.accepted_transcript(&raw, mode) else {
+        let Some(cleanup_res) = self.accepted_transcript(&raw) else {
             return Err("hallucination filter dropped output".into());
         };
         let duration_ms = u32::try_from(pcm.len() / 16).unwrap_or(u32::MAX);
@@ -3769,7 +3656,7 @@ impl PipelineHandle {
             store
                 .insert(&NewHistoryEntry {
                     duration_ms,
-                    mode: mode.to_string(),
+                    mode: "clean".into(),
                     src_lang: source.src_lang.clone(),
                     dst_lang: source.dst_lang.clone(),
                     asr_model: model_id.to_string(),
@@ -3842,29 +3729,9 @@ pub(crate) fn single_pass_pause_ready(
     }
 }
 
-/// Empty `requested` is the session mode captured at the start of the call.
-/// The stored mode is this result, not a later read of the session mode.
-fn resolved_mode(requested: &str, session: &str) -> Result<String, String> {
-    let requested = requested.trim();
-    let mode = if requested.is_empty() {
-        session.trim()
-    } else {
-        requested
-    };
-    if !matches!(mode, "plain" | "clean" | "email" | "bullet" | "code") {
-        return Err(format!("unknown mode: {mode}"));
-    }
-    Ok(mode.to_string())
-}
-
-/// Same mode and same model cannot be retranscribed. Missing audio is not decided here.
-fn repeats_source_mode_and_model(
-    source_mode: &str,
-    source_model: &str,
-    mode: &str,
-    model_id: &str,
-) -> bool {
-    source_mode == mode && source_model == model_id
+/// Same model cannot be retranscribed. Missing audio is not decided here.
+fn repeats_source_model(source_model: &str, model_id: &str) -> bool {
+    source_model == model_id
 }
 
 fn phrase_table(pairs: &[crate::config::Replacement]) -> Vec<crate::text::Replacement> {
@@ -4244,7 +4111,6 @@ impl PipelineHandle {
     pub fn force_listening_for_test(&self) {
         if let Ok(mut st) = self.inner.state.lock() {
             st.dbus_state = SessionState::LISTENING.to_string();
-            st.utterance_mode = "plain".to_string();
             st.listen_started = Some(Instant::now());
             st.cancel.store(false, Ordering::SeqCst);
         }
@@ -4442,22 +4308,22 @@ mod tests {
         let store = HistoryStore::open(dir.path().join("t.db")).expect("open");
         let pipe = PipelineHandle::new(cfg, store, None, dir.path().join("audio"));
 
-        assert!(pipe.accepted_transcript("thanks for watching", "plain").is_none());
+        assert!(pipe.accepted_transcript("thanks for watching").is_none());
         assert_eq!(
-            pipe.accepted_transcript("hi period", "plain").map(|r| r.text).as_deref(),
-            Some("hello.")
+            pipe.accepted_transcript("hi period").map(|r| r.text).as_deref(),
+            Some("Hello.")
         );
         assert_eq!(
-            pipe.accepted_transcript("nar ad", "plain").map(|r| r.text).as_deref(),
-            Some("Narad")
+            pipe.accepted_transcript("nar ad").map(|r| r.text).as_deref(),
+            Some("Narad.")
         );
         assert_eq!(
-            pipe.accepted_transcript("camel case user name", "plain").map(|r| r.text).as_deref(),
-            Some("userName")
+            pipe.accepted_transcript("variable camel case user name").map(|r| r.text).as_deref(),
+            Some("Variable userName.")
         );
         assert_eq!(
-            pipe.accepted_transcript("hello world", "plain").map(|r| r.text).as_deref(),
-            Some("hello world")
+            pipe.accepted_transcript("hello world").map(|r| r.text).as_deref(),
+            Some("Hello world.")
         );
     }
 
@@ -4538,34 +4404,26 @@ mod tests {
     async fn file_transcribe_refuses_translation_and_overlap() {
         let (_dir, pipe) = test_pipe();
         let err = pipe
-            .transcribe("/no/such/clip.mp3", "plain", "hi")
+            .transcribe("/no/such/clip.mp3", "hi")
             .expect_err("hi");
         assert!(err.contains("translation is a Phase 3 feature"), "{err}");
         assert_eq!(row_count(&pipe), 0);
 
         pipe.inner.transcribing.store(true, Ordering::SeqCst);
         let err = pipe
-            .transcribe("/no/such/clip.mp3", "", "")
+            .transcribe("/no/such/clip.mp3", "")
             .expect_err("busy");
         assert!(err.contains("transcription in progress"), "{err}");
         assert_eq!(row_count(&pipe), 0);
 
         let err = pipe
-            .begin_listen(None, ListenTrigger::Open)
+            .begin_listen(ListenTrigger::Open)
             .await
             .expect_err("listen");
         assert!(err.contains("transcription in progress"), "{err}");
         let st = pipe.inner.state.lock().expect("state");
         assert!(st.capture.is_none());
         assert_ne!(st.dbus_state, SessionState::LISTENING);
-    }
-
-    #[test]
-    fn resolved_mode_trims_or_uses_the_session_mode() {
-        assert_eq!(resolved_mode("  code ", "plain").expect("code"), "code");
-        assert_eq!(resolved_mode("", "bullet").expect("bullet"), "bullet");
-        let err = resolved_mode("nope", "plain").expect_err("nope");
-        assert!(err.contains("unknown mode: nope"), "{err}");
     }
 
     #[test]
@@ -4586,37 +4444,6 @@ mod tests {
     }
 
     #[test]
-    fn set_mode_accepts_code_and_rejects_unknown() {
-        let (_dir, pipe) = test_pipe();
-        pipe.set_mode("code").expect("code");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "code");
-        pipe.set_mode("  email  ").expect("trimmed");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
-        let err = pipe.set_mode("nope").expect_err("nope");
-        assert!(err.contains("unknown mode: nope"), "{err}");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
-        let padded = pipe.set_mode("  nope  ").expect_err("padded");
-        assert!(padded.contains("unknown mode: nope"), "{padded}");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
-        assert_eq!(pipe.config().general.active_mode, "plain");
-    }
-
-    #[test]
-    fn set_mode_while_listening_keeps_the_utterance_mode() {
-        let (_dir, pipe) = test_pipe();
-        {
-            let mut st = pipe.inner.state.lock().expect("state");
-            st.dbus_state = SessionState::LISTENING.to_string();
-            st.mode = "plain".into();
-            st.utterance_mode = "plain".into();
-        }
-        pipe.set_mode("email").expect("email");
-        let st = pipe.inner.state.lock().expect("state");
-        assert_eq!(st.utterance_mode, "plain");
-        assert_eq!(st.mode, "email");
-    }
-
-    #[test]
     fn retained_dictation_stores_the_recognizer_samples() {
         let dir = TempDir::new().expect("tempdir");
         let mut cfg = NaradConfig::default();
@@ -4627,7 +4454,7 @@ mod tests {
         let id = pipe
             .record_dictation(
                 12,
-                "plain".into(),
+                "clean".into(),
                 "test".into(),
                 "hello".into(),
                 "hello".into(),
@@ -4648,18 +4475,14 @@ mod tests {
     }
 
     #[test]
-    fn same_mode_and_model_refuses_and_a_different_mode_allows() {
-        assert!(repeats_source_mode_and_model(
-            "plain",
+    fn same_model_refuses_and_different_model_allows() {
+        assert!(repeats_source_model(
             "parakeet-ctc-110m-int8",
-            "plain",
             "parakeet-ctc-110m-int8"
         ));
-        assert!(!repeats_source_mode_and_model(
-            "plain",
+        assert!(!repeats_source_model(
             "parakeet-ctc-110m-int8",
-            "email",
-            "parakeet-ctc-110m-int8"
+            "whisper-small-en"
         ));
     }
 
@@ -4669,7 +4492,7 @@ mod tests {
         pipe.set_paused(true).expect("pause");
         let id = insert_hello(&pipe);
         assert_eq!(
-            pipe.retranscribe(id, "email", "other-model")
+            pipe.retranscribe(id, "other-model")
                 .expect_err("no audio"),
             "no audio"
         );
@@ -4677,7 +4500,7 @@ mod tests {
     }
 
     #[test]
-    fn retranscribe_same_mode_and_model_adds_no_row() {
+    fn retranscribe_same_model_adds_no_row() {
         let (dir, pipe) = test_pipe();
         let id = insert_hello(&pipe);
         let audio = dir.path().join("audio");
@@ -4690,8 +4513,8 @@ mod tests {
         })
         .expect("path");
         assert_eq!(
-            pipe.retranscribe(id, "plain", "test").expect_err("same"),
-            "same mode and model"
+            pipe.retranscribe(id, "test").expect_err("same"),
+            "same model"
         );
         assert_eq!(row_count(&pipe), 1);
         let stored = pipe
@@ -5046,7 +4869,7 @@ mod tests {
     fn paused_dictation_pastes_without_a_row_and_unpaused_inserts() {
         let (_dir, pipe) = test_pipe();
         pipe.set_paused(true).expect("pause");
-        assert!(pipe.snapshot_props().expect("props").2);
+        assert!(pipe.snapshot_props().expect("props").1);
 
         let paused_id = dictate(&pipe, "hello").expect("paused dictation succeeds");
         assert!(paused_id.is_none());
@@ -5055,7 +4878,7 @@ mod tests {
         let copied = pipe
             .record_dictation(
                 12,
-                "plain".into(),
+                "clean".into(),
                 "test".into(),
                 "hello".into(),
                 "hello".into(),
@@ -5073,7 +4896,7 @@ mod tests {
         assert_eq!(history_len(&pipe), 1);
 
         pipe.set_paused(false).expect("unpause");
-        assert!(!pipe.snapshot_props().expect("props").2);
+        assert!(!pipe.snapshot_props().expect("props").1);
         let id = dictate(&pipe, "hello")
             .expect("unpaused dictation")
             .expect("history id");
@@ -5272,31 +5095,30 @@ mod tests {
     }
 
     #[test]
-    fn accepted_transcript_applies_itn_in_cleanup_modes_and_skips_plain_and_code() {
+    fn accepted_transcript_always_applies_clean_and_itn() {
         let (_dir, pipe) = test_pipe();
 
-        let plain = pipe
-            .accepted_transcript("pay twenty five dollars at three thirty p.m.", "plain")
-            .expect("plain accepted");
-        assert_eq!(plain.text, "pay twenty five dollars at three thirty p.m.");
-        assert!(!plain.flagged);
-
         let clean_time = pipe
-            .accepted_transcript("pay twenty five dollars at three thirty p.m.", "clean")
-            .expect("clean time accepted");
+            .accepted_transcript("pay twenty five dollars at three thirty p.m.")
+            .expect("time accepted");
         assert_eq!(clean_time.text, "Pay $25 at 3:30 PM.");
         assert!(!clean_time.flagged, "GroundingGuard must accept post-ITN tokens");
 
         let clean = pipe
-            .accepted_transcript("um grow revenue by twelve point five percent period", "clean")
+            .accepted_transcript("um grow revenue by twelve point five percent period")
             .expect("clean accepted");
         assert_eq!(clean.text, "Grow revenue by 12.5%.");
         assert!(!clean.flagged, "GroundingGuard must accept post-ITN tokens");
 
-        let code = pipe
-            .accepted_transcript("port twenty five", "code")
-            .expect("code accepted");
-        assert_eq!(code.text, "port twenty five");
+        let port = pipe
+            .accepted_transcript("port twenty five")
+            .expect("port accepted");
+        assert_eq!(port.text, "Port 25.");
+
+        let spoken_email_prefix = pipe
+            .accepted_transcript("email: send twenty five dollars")
+            .expect("prefix accepted as normal prose");
+        assert_eq!(spoken_email_prefix.text, "Email: send $25.");
     }
 
     #[test]
@@ -5350,42 +5172,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_mode_leaves_text_unchanged_and_cleanup_flagged_false() {
+    fn unified_cleanup_applies_heuristics_and_not_flagged() {
         let (_dir, pipe) = test_pipe();
         let raw = "um I think basically we should talk";
-        let res = pipe.accepted_transcript(raw, "plain").expect("transcript");
-        assert_eq!(res.text, raw);
-        assert!(!res.applied);
-        assert!(!res.flagged);
-
-        let id = pipe
-            .record_dictation(
-                10,
-                "plain".into(),
-                "test".into(),
-                raw.into(),
-                res.text,
-                res.flagged,
-                InsertOutcome::Inserted,
-                &[],
-            )
-            .expect("record")
-            .expect("id");
-
-        let entry = pipe
-            .with_store(|s| s.get(id).map_err(|e| e.to_string()))
-            .expect("store")
-            .expect("entry");
-        assert_eq!(entry.final_text, raw);
-        assert_eq!(entry.mode, "plain");
-        assert!(!entry.cleanup_flagged);
-    }
-
-    #[test]
-    fn clean_mode_applies_heuristics_and_not_flagged() {
-        let (_dir, pipe) = test_pipe();
-        let raw = "um I think basically we should talk";
-        let res = pipe.accepted_transcript(raw, "clean").expect("transcript");
+        let res = pipe.accepted_transcript(raw).expect("transcript");
         assert_eq!(res.text, "I think we should talk.");
         assert!(res.applied);
         assert!(!res.flagged);
@@ -5449,20 +5239,20 @@ mod tests {
         assert_eq!(entry.final_text, raw); // pre-cleanup text restored
         assert!(entry.cleanup_flagged);
 
-        // Also test file transcription store_file_row with ungrounded flagged in email mode
-        let email_raw = "Short update.";
-        let email_bloated = "Short update. ".repeat(30);
-        let email_res = guard.validate(email_raw, &email_bloated, "email");
-        assert_eq!(email_res.text, email_raw);
-        assert!(email_res.flagged);
+        // Also test file transcription store_file_row with ungrounded flagged
+        let file_raw = "Short update.";
+        let file_bloated = "Short update. ".repeat(30);
+        let file_res = guard.validate(file_raw, &file_bloated, "clean");
+        assert_eq!(file_res.text, file_raw);
+        assert!(file_res.flagged);
 
         let file_id = pipe
             .store_file_row(
-                "email",
+                "clean",
                 "test",
-                email_raw,
-                &email_res.text,
-                email_res.flagged,
+                file_raw,
+                &file_res.text,
+                file_res.flagged,
                 &[],
             )
             .expect("store file row");
@@ -5470,7 +5260,7 @@ mod tests {
             .with_store(|s| s.get(file_id).map_err(|e| e.to_string()))
             .expect("store")
             .expect("entry");
-        assert_eq!(file_entry.final_text, email_raw);
+        assert_eq!(file_entry.final_text, file_raw);
         assert!(file_entry.cleanup_flagged);
     }
 
@@ -5487,70 +5277,21 @@ mod tests {
     }
 
     #[test]
-    fn focus_mode_switching_and_manual_override() {
-        let mut cfg = NaradConfig::default();
-        cfg.general.active_mode = "plain".to_string();
-        cfg.profiles.push(crate::config::AppProfile {
-            app_id: "code".into(),
-            mode: "code".into(),
-            paste_with_shift: None,
-        });
-        cfg.profiles.push(crate::config::AppProfile {
-            app_id: "slack".into(),
-            mode: "bullet".into(),
-            paste_with_shift: None,
-        });
-
-        let (_dir, pipe) = test_pipe_with_config(cfg);
-        // Initially default mode
-        assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
-
-        // Focus app with profile: automatically switches mode
-        pipe.report_focus("com.visualstudio.code").expect("focus");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "code");
-
-        // Manual set_mode overrides while focused on this app
-        pipe.set_mode("email").expect("set_mode");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
-
-        // Reporting same focus keeps the manual override
-        pipe.report_focus("com.visualstudio.code").expect("focus again");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
-
-        // Switching focus to another app clears manual override and applies that app's profile mode
-        pipe.report_focus("com.slack.Slack").expect("focus slack");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "bullet");
-
-        // Switching focus to app without profile reverts to general.active_mode
-        pipe.report_focus("org.mozilla.firefox").expect("focus firefox");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
-
-        // Empty focus reverts to general.active_mode
-        pipe.report_focus("com.visualstudio.code").expect("focus code");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "code");
-        pipe.report_focus("").expect("focus empty");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
-    }
-
-    #[test]
     fn focused_is_terminal_profile_paste_with_shift_override() {
         let mut cfg = NaradConfig::default();
         // App that is NOT in TERMINAL_APPS, but has paste_with_shift = Some(true)
         cfg.profiles.push(crate::config::AppProfile {
             app_id: "com.editor.CustomEditor".into(),
-            mode: "plain".into(),
             paste_with_shift: Some(true),
         });
         // App that IS in TERMINAL_APPS (e.g. "org.gnome.Terminal"), but has paste_with_shift = Some(false)
         cfg.profiles.push(crate::config::AppProfile {
             app_id: "org.gnome.Terminal".into(),
-            mode: "plain".into(),
             paste_with_shift: Some(false),
         });
         // App with no shift override (None)
         cfg.profiles.push(crate::config::AppProfile {
             app_id: "slack".into(),
-            mode: "plain".into(),
             paste_with_shift: None,
         });
 
@@ -5603,7 +5344,15 @@ mod tests {
             insert::with_test_primary_selection(mock, async {
                 pipe.request_selection_command();
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(pipe.snapshot_props().expect("props").1, "selection");
+                assert_eq!(
+                    pipe.inner
+                        .state
+                        .lock()
+                        .expect("state")
+                        .selection_context
+                        .as_deref(),
+                    Some("don't do it, won't work")
+                );
 
                 let id = pipe
                     .finish_transcript("make this formal")
@@ -5628,17 +5377,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spoken_prefix_overrides_active_mode_and_applies_email_formatting() {
+    async fn spoken_mode_prefix_stays_literal_clean_prose() {
         let (_dir, pipe) = test_pipe();
-        assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
 
         let res = pipe
-            .accepted_transcript("email: meeting at two", "plain")
+            .accepted_transcript("email: send twenty five dollars")
             .expect("transcript");
-        assert_eq!(
-            res.text,
-            "Hi,\n\nMeeting at two.\n\nBest,\nSender"
-        );
+        assert_eq!(res.text, "Email: send $25.");
 
         let pasted = Arc::new(Mutex::new(Vec::new()));
         insert::with_test_inserts(Arc::clone(&pasted), async {
@@ -5651,28 +5396,15 @@ mod tests {
                 .with_store(|s| s.get(id).map_err(|e| e.to_string()))
                 .expect("store")
                 .expect("entry");
-            assert_eq!(entry.mode, "email");
-            assert_eq!(
-                entry.final_text,
-                "Hi,\n\nMeeting at two.\n\nBest,\nSender"
-            );
+            assert_eq!(entry.mode, "clean");
+            assert_eq!(entry.final_text, "Email: meeting at two.");
         })
         .await;
     }
 
-    #[test]
-    fn set_mode_accepts_clean_and_selection() {
-        let (_dir, pipe) = test_pipe();
-        pipe.set_mode("clean").expect("clean");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "clean");
-        pipe.set_mode("selection").expect("selection");
-        assert_eq!(pipe.snapshot_props().expect("props").1, "selection");
-    }
-
     #[tokio::test]
-    async fn selection_command_preserves_persistent_session_mode_and_subsequent_dictation() {
+    async fn selection_command_resets_context_for_subsequent_dictation() {
         let (_dir, pipe) = test_pipe();
-        assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
 
         let mock_sel = Arc::new(Mutex::new(Some("original text".to_string())));
         insert::with_test_primary_selection(mock_sel, async {
@@ -5694,10 +5426,6 @@ mod tests {
             assert_eq!(entry.kind, "selection_command");
             assert_eq!(entry.final_text, "ORIGINAL TEXT");
 
-            // Session mode must NOT be latched to selection
-            assert_eq!(pipe.snapshot_props().expect("props").1, "plain");
-
-            // Subsequent dictation must be classified as normal dictation in plain mode
             let next_id = pipe
                 .finish_transcript("regular dictation")
                 .await
@@ -5708,8 +5436,8 @@ mod tests {
                 .expect("store")
                 .expect("next entry");
             assert_eq!(next_entry.kind, "dictation");
-            assert_eq!(next_entry.mode, "plain");
-            assert_eq!(next_entry.final_text, "regular dictation");
+            assert_eq!(next_entry.mode, "clean");
+            assert_eq!(next_entry.final_text, "Regular dictation.");
         })
         .await;
     }
@@ -5761,13 +5489,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_word_custom_phrase_and_mode_preservation() {
+    async fn wake_word_custom_phrase_starts_listening() {
         let mut cfg = NaradConfig::default();
         cfg.activation.wake_word_enabled = true;
         cfg.activation.wake_word_phrase = "start recording".to_string();
 
         let (_dir, pipe) = test_pipe_with_config(cfg);
-        pipe.set_mode("email").expect("set_mode");
 
         // "hey narad" does not trigger custom phrase
         let default_samples = crate::wakeword::generate_wake_phrase_samples("hey narad", 16_000);
@@ -5782,7 +5509,6 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(pipe.is_listening());
-        assert_eq!(pipe.snapshot_props().expect("props").1, "email");
     }
 
     #[tokio::test]
@@ -5795,7 +5521,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
             }
             assert!(pipe.is_listening());
@@ -5986,12 +5711,10 @@ mod tests {
         let mut cfg = NaradConfig::default();
         cfg.profiles.push(crate::config::AppProfile {
             app_id: "com.visualstudio.code".into(),
-            mode: "code".into(),
             paste_with_shift: None,
         });
         cfg.profiles.push(crate::config::AppProfile {
             app_id: "org.gnome.Terminal".into(),
-            mode: "plain".into(),
             paste_with_shift: Some(true),
         });
 
@@ -6006,7 +5729,6 @@ mod tests {
         pipe.report_focus("com.visualstudio.code").expect("focus");
         assert!(!pipe.ibus_engine_state().is_terminal);
         assert!(pipe.ibus_engine_state().is_ime_supported());
-        assert_eq!(pipe.snapshot_props().expect("props").1, "code");
     }
 
     #[test]
@@ -6033,27 +5755,13 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_pipeline_formats_punctuation() {
+    fn speech_repair_pruning_pipeline_end_to_end() {
         let (_dir, pipe) = test_pipe();
         let res = pipe
-            .accepted_transcript("std :: vector", "code")
+            .accepted_transcript("meet at four no wait five pm")
             .expect("transcript");
-        assert_eq!(res.text, "std::vector");
-
-        let res2 = pipe
-            .accepted_transcript("let x : i32 ;", "code")
-            .expect("transcript");
-        assert_eq!(res2.text, "let x: i32;");
-    }
-
-    #[test]
-    fn plain_mode_pipeline_leaves_speech_repairs_verbatim() {
-        let (_dir, pipe) = test_pipe();
-        let res = pipe
-            .accepted_transcript("meet at four no wait five pm", "plain")
-            .expect("transcript");
-        assert_eq!(res.text, "meet at four no wait five pm");
-        assert!(!res.applied);
+        assert_eq!(res.text, "Meet at 5 PM.");
+        assert!(res.applied);
         assert!(!res.flagged);
     }
 
@@ -6062,7 +5770,7 @@ mod tests {
         let (_dir, pipe) = test_pipe();
         let raw = "there going to put there bags over their";
         let res = pipe
-            .accepted_transcript(raw, "clean")
+            .accepted_transcript(raw)
             .expect("transcript");
         assert_eq!(res.text, "They're going to put their bags over there.");
     }
@@ -6073,7 +5781,7 @@ mod tests {
         let pasted = Arc::new(Mutex::new(Vec::new()));
 
         insert::with_test_inserts(Arc::clone(&pasted), async {
-            pipe.spawn_listen(None, ListenTrigger::Open);
+            pipe.spawn_listen(ListenTrigger::Open);
             for _ in 0..50 {
                 if pipe.is_listening() {
                     break;
@@ -6133,7 +5841,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.clause_start_sample = 0;
             }
 
@@ -6207,7 +5914,6 @@ mod tests {
         {
             let mut st = pipe.inner.state.lock().expect("state");
             st.dbus_state = SessionState::LISTENING.to_string();
-            st.utterance_mode = "plain".to_string();
             st.clause_start_sample = 100;
         }
 
@@ -6325,7 +6031,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
                 st.clausal_commits.push("Prior clause.".into());
                 // Stale snapshot at stop entry would be 0; pump already advanced to mid-buffer.
@@ -6347,7 +6052,7 @@ mod tests {
                 .expect("store")
                 .expect("entry");
             assert!(entry.final_text.contains("Prior clause."));
-            assert!(entry.final_text.contains("stop-tail 8000"));
+            assert!(entry.final_text.contains("Stop-tail 8000."));
         })
         .await;
     }
@@ -6375,7 +6080,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
                 st.clausal_commits.push("Already committed clause.".into());
                 st.clause_start_sample = clause_start;
@@ -6406,7 +6110,7 @@ mod tests {
                 commits.final_text
             );
             assert!(
-                commits.final_text.contains("tail tier2 8000 samples"),
+                commits.final_text.contains("Tail tier2 8000 samples."),
                 "history must include Tier-2 tail text: {}",
                 commits.final_text
             );
@@ -6511,7 +6215,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
                 st.clausal_commits.push("hello world".into());
                 st.clause_start_sample = 16_000;
@@ -6559,7 +6262,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
                 st.clausal_commits.push("raw spoken words".into());
                 st.clause_start_sample = 16_000;
@@ -6634,7 +6336,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
                 st.listen_started = Some(Instant::now());
                 st.clause_start_sample = 0;
                 st.capture = Some(audio::CaptureHandle::stub_for_test(pcm));
@@ -6675,7 +6376,6 @@ mod tests {
             {
                 let mut st = pipe.inner.state.lock().expect("state");
                 st.dbus_state = SessionState::LISTENING.to_string();
-                st.utterance_mode = "plain".to_string();
             }
             let first = pipe.commit_clause("Wouldn't it.").await;
             assert_eq!(first.as_deref(), Some("Wouldn't it."));
@@ -6762,12 +6462,8 @@ mod tests {
             .expect("Parakeet TDT decode");
 
         let (_dir, pipe) = test_pipe();
-        let plain_out = pipe
-            .accepted_transcript(&decoded, "plain")
-            .map(|r| r.text)
-            .unwrap_or_default();
         let clean_out = pipe
-            .accepted_transcript(&decoded, "clean")
+            .accepted_transcript(&decoded)
             .map(|r| r.text)
             .unwrap_or_default();
 
@@ -6777,10 +6473,8 @@ mod tests {
             voiced.len() as f64 / 16000.0
         );
         println!("[120.wav decoded]: {decoded}");
-        println!("[120.wav plain]:   {plain_out}");
         println!("[120.wav clean]:   {clean_out}");
 
-        assert!(!plain_out.to_ascii_lowercase().contains("i'm sorry"));
         assert!(!clean_out.to_ascii_lowercase().contains("i'm sorry"));
         assert!(!clean_out.contains("Editor"));
     }
@@ -6821,7 +6515,6 @@ mod tests {
 
         struct MockSession {
             samples_seen: usize,
-            mode: String,
             trie: Option<Arc<ContextBiasingTrie>>,
         }
         impl StreamingSession for MockSession {
@@ -6830,9 +6523,6 @@ mod tests {
             }
             fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>> {
                 self.trie.as_ref()
-            }
-            fn set_mode(&mut self, mode: &str) {
-                self.mode = mode.to_string();
             }
             fn feed_prosodic_event(&mut self, _event: ProsodicEvent) -> Option<ProsodicPunctuationAction> {
                 None
@@ -6882,7 +6572,6 @@ mod tests {
             fn create_session(&self) -> anyhow::Result<Box<dyn StreamingSession>> {
                 Ok(Box::new(MockSession {
                     samples_seen: 0,
-                    mode: "plain".to_string(),
                     trie: self.context_trie(),
                 }))
             }
@@ -6892,7 +6581,6 @@ mod tests {
             ) -> anyhow::Result<Box<dyn StreamingSession>> {
                 Ok(Box::new(MockSession {
                     samples_seen: 0,
-                    mode: "plain".to_string(),
                     trie: Some(trie),
                 }))
             }
@@ -6960,7 +6648,7 @@ mod tests {
             .await
             .expect("vad-gated mock tier2 clause");
         assert_eq!(vad_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(clause_out, "mock offline 400 hw=false");
+        assert_eq!(clause_out, "Mock offline 400 hw=false.");
     }
 
     #[test]

@@ -74,7 +74,6 @@ pub trait OfflineAsrBackend: Send + Sync {
 pub trait StreamingSession: Send {
     fn set_context_trie(&mut self, trie: Arc<ContextBiasingTrie>);
     fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>>;
-    fn set_mode(&mut self, mode: &str);
     fn feed_prosodic_event(&mut self, event: ProsodicEvent) -> Option<ProsodicPunctuationAction>;
     fn feed_prosodic_pause(&mut self, duration: Duration) -> Option<ProsodicPunctuationAction>;
     fn accept_waveform(&mut self, sample_rate: u32, samples: &[f32]);
@@ -114,10 +113,6 @@ impl<T: StreamingSession + ?Sized> StreamingSession for Box<T> {
 
     fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>> {
         (**self).context_trie()
-    }
-
-    fn set_mode(&mut self, mode: &str) {
-        (**self).set_mode(mode);
     }
 
     fn feed_prosodic_event(&mut self, event: ProsodicEvent) -> Option<ProsodicPunctuationAction> {

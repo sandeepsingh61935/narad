@@ -140,7 +140,7 @@ impl ToolCallResult {
 /// Backend interface providing operational access for MCP tools.
 pub trait McpBackend: Send + Sync {
     /// Control dictation session: 'start', 'stop', or 'cancel'.
-    fn dictate(&self, action: &str, mode: Option<&str>) -> Result<String, String>;
+    fn dictate(&self, action: &str) -> Result<String, String>;
 
     /// Query history entries from the local SQLite store.
     fn get_history(&self, query: Option<&str>, limit: Option<usize>) -> Result<Vec<Value>, String>;
@@ -166,7 +166,6 @@ pub struct VocabularyEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalDaemonState {
     pub state: String,
-    pub active_mode: String,
     pub active_model: String,
     pub vocabulary: Vec<VocabularyEntry>,
 }
@@ -175,7 +174,6 @@ impl Default for LocalDaemonState {
     fn default() -> Self {
         Self {
             state: "idle".to_string(),
-            active_mode: "plain".to_string(),
             active_model: "parakeet-ctc-110m-int8".to_string(),
             vocabulary: Vec::new(),
         }
@@ -213,19 +211,14 @@ impl LocalMcpBackend {
 }
 
 impl McpBackend for LocalMcpBackend {
-    fn dictate(&self, action: &str, mode: Option<&str>) -> Result<String, String> {
+    fn dictate(&self, action: &str) -> Result<String, String> {
         let action_clean = action.trim().to_lowercase();
         let mut st = self.state.lock().map_err(|e| e.to_string())?;
 
         match action_clean.as_str() {
             "start" => {
                 st.state = "listening".to_string();
-                if let Some(m) = mode {
-                    if !m.trim().is_empty() {
-                        st.active_mode = m.trim().to_string();
-                    }
-                }
-                Ok(format!("Dictation started in '{}' mode", st.active_mode))
+                Ok("Dictation started".to_string())
             }
             "stop" => {
                 st.state = "idle".to_string();
@@ -303,7 +296,6 @@ impl McpBackend for LocalMcpBackend {
 
         Ok(json!({
             "state": st.state,
-            "active_mode": st.active_mode,
             "active_model": st.active_model,
             "hardware_capabilities": hw,
         }))
@@ -354,10 +346,6 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["start", "stop", "cancel"],
                         "description": "Dictation action to perform: 'start', 'stop', or 'cancel'."
-                    },
-                    "mode": {
-                        "type": "string",
-                        "description": "Optional dictation mode (e.g. 'plain', 'code', 'command')."
                     }
                 },
                 "required": ["action"]
@@ -603,8 +591,7 @@ impl<B: McpBackend + 'static> McpServer<B> {
                         return ToolCallResult::error("Missing required string parameter 'action'")
                     }
                 };
-                let mode = args.get("mode").and_then(|v| v.as_str());
-                match self.backend.dictate(action, mode) {
+                match self.backend.dictate(action) {
                     Ok(msg) => ToolCallResult::success(msg),
                     Err(err) => ToolCallResult::error(err),
                 }

@@ -513,7 +513,39 @@ fn parse_events(raw: &str) -> Vec<Event> {
             }
             events.push(Event::Boundary);
             if i > start {
-                events.push(Event::Literal(restyle(&tokens[start..i], style)));
+                let mut restyle_tokens: Vec<&str> = Vec::with_capacity(i - start);
+                let mut trailing_punct: Option<char> = None;
+                for (offset, raw_tok) in tokens[start..i].iter().enumerate() {
+                    let is_last = offset + 1 == i - start;
+                    let stripped = if is_last {
+                        let trimmed = raw_tok.trim_end_matches(|c: char| {
+                            matches!(c, '.' | ',' | '?' | '!' | ';' | ':')
+                        });
+                        if trimmed.len() < raw_tok.len() {
+                            trailing_punct = raw_tok[trimmed.len()..].chars().next();
+                        }
+                        trimmed
+                    } else {
+                        raw_tok.trim_end_matches(',')
+                    };
+                    if !stripped.is_empty() {
+                        restyle_tokens.push(stripped);
+                    }
+                }
+                if !restyle_tokens.is_empty() {
+                    events.push(Event::Literal(restyle(&restyle_tokens, style)));
+                }
+                if let Some(ch) = trailing_punct {
+                    match ch {
+                        '.' => events.push(Event::Period),
+                        ',' => events.push(Event::Comma),
+                        '?' => events.push(Event::Question),
+                        '!' => events.push(Event::Exclamation),
+                        ':' => events.push(Event::Colon),
+                        ';' => events.push(Event::Semicolon),
+                        _ => {}
+                    }
+                }
             }
             continue;
         }
@@ -616,7 +648,7 @@ enum CaseStyle {
 
 fn case_style_at(tokens: &[&str], index: usize) -> Option<CaseStyle> {
     let word = tokens[index].to_ascii_lowercase();
-    let next = tokens.get(index + 1)?.to_ascii_lowercase();
+    let next = normalize_command_word(tokens.get(index + 1)?);
     if next != "case" {
         return None;
     }
@@ -975,6 +1007,13 @@ mod tests {
             apply_commands("alpha period beta scratch that scratch that gamma"),
             "gamma"
         );
+    }
+
+    #[test]
+    fn case_commands_tolerate_asr_punctuation() {
+        assert_eq!(apply_commands("Camel case, user name"), "userName");
+        assert_eq!(apply_commands("Camel case, user name."), "userName.");
+        assert_eq!(apply_commands("Snake case, max, retry."), "max_retry.");
     }
 
     #[test]

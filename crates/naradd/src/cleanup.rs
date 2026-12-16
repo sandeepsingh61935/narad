@@ -432,10 +432,21 @@ fn standardize_sentence(text: &str) -> String {
         return String::new();
     }
 
+    let first_word = text.split_whitespace().next().unwrap_or("");
+    let preserve_first_case = first_word.chars().next().is_some_and(|c| c.is_lowercase())
+        && first_word
+            .chars()
+            .skip(1)
+            .any(|c| c.is_uppercase() || c == '_');
+
     let mut chars_iter = text.chars();
     let first = chars_iter.next().unwrap();
     let mut result = String::new();
-    result.extend(first.to_uppercase());
+    if preserve_first_case {
+        result.push(first);
+    } else {
+        result.extend(first.to_uppercase());
+    }
     result.push_str(chars_iter.as_str());
 
     let char_vec: Vec<char> = result.chars().collect();
@@ -465,7 +476,18 @@ fn standardize_sentence(text: &str) -> String {
 
     let trimmed_punct = final_text.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']'));
     if !trimmed_punct.ends_with('.') && !trimmed_punct.ends_with('!') && !trimmed_punct.ends_with('?') {
-        final_text.push('.');
+        let closing_suffix_len = final_text.len() - trimmed_punct.len();
+        if trimmed_punct.ends_with(',') || trimmed_punct.ends_with(';') {
+            let cut = trimmed_punct.len() - 1;
+            let suffix = final_text[trimmed_punct.len()..].to_string();
+            final_text.truncate(cut);
+            final_text.push('.');
+            if closing_suffix_len > 0 {
+                final_text.push_str(&suffix);
+            }
+        } else {
+            final_text.push('.');
+        }
     }
 
     final_text
@@ -1397,6 +1419,11 @@ mod tests {
 
         let sentence = "First sentence. Second sentence.";
         assert_eq!(clean_text(sentence), "First sentence. Second sentence.");
+
+        assert_eq!(clean_text("userName"), "userName.");
+        assert_eq!(clean_text("user_name"), "user_name.");
+        assert_eq!(clean_text("Hello,"), "Hello.");
+        assert_eq!(clean_text("He said, \"hello,\""), "He said, \"hello.\"");
     }
 
     #[test]

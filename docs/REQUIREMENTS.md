@@ -26,8 +26,7 @@ Status: **finalised v1 scope** (2026-10-09). Phases referenced below are defined
 
 - **Utterance** — one recording session, from activation to stop.
 - **Raw transcript** — speech-recognition output, untouched.
-- **Final text** — what is inserted, after dictionary, commands, translation, and cleanup.
-- **Mode** — a named pipeline preset (e.g. *Plain*, *Email*, *Notes*, *Code*) controlling cleanup, formatting, and translation.
+- **Final text** — what is inserted, after dictionary, commands, ITN, and cleanup.
 - **Model pack** — an installable model: speech (ASR), translation (MT), cleanup (LLM), or wake word.
 - **Target app** — the app that had focus when dictation started.
 
@@ -40,8 +39,8 @@ Status: **finalised v1 scope** (2026-10-09). Phases referenced below are defined
 | FR-ACT-1 | Global dictation hotkey works in any app. **Hold** = push-to-talk (stops on release). **Tap** = toggle (stops on second tap or auto-stop). Hold vs tap is distinguished by a press-duration threshold (default 250 ms). | 1 |
 | FR-ACT-2 | Floating HUD: clicking the anchor toggles dictation. | 1 |
 | FR-ACT-3 | `Esc` cancels an in-progress recording (audio is discarded, nothing inserted, nothing saved). | 1 |
-| FR-ACT-4 | Mode hotkeys start dictation directly in a given mode (e.g. `Ctrl+Alt+1..9`). | 4 |
-| FR-ACT-5 | Spoken mode prefix (e.g. "email: …", "bullet list: …") selects a mode for that utterance. | 4 |
+| FR-ACT-4 | [Superseded] Dictation runs through a single unified clean + ITN pipeline with no mode hotkeys (`Ctrl+Alt+1..9` removed). | — |
+| FR-ACT-5 | [Superseded] Spoken mode prefixes (`"email: …"`, `"bullet list: …"`, `"code: …"`) are removed; all dictation stays on the unified clean + ITN pipeline. | — |
 | FR-ACT-6 | Wake word ("Hey Narad"), fully local, **off by default**. | 5 |
 | FR-ACT-7 | All hotkeys are user-configurable. | 1 |
 
@@ -53,7 +52,6 @@ Default hotkeys (proposed, configurable):
 | Selection command | `Ctrl+Alt+R` |
 | Paste last transcription | `Ctrl+Alt+V` |
 | Undo last insertion | `Ctrl+Alt+Z` |
-| Dictate in mode N | `Ctrl+Alt+1..9` |
 | Cancel (only while recording) | `Esc` |
 
 ### 4.2 Floating HUD
@@ -65,8 +63,8 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 | FR-DOT-1 | Always-on-top floating HUD: compact circular anchor (~28px), draggable; position persists across restarts. | 1 |
 | FR-DOT-2 | States: **idle** (neutral anchor); **listening** (Adwaita Blue anchor expanding into pure 16-band audio-frequency waveform responding to vocal frequencies; zero text, zero buttons, zero timer); **processing** (gentle wave settling/pulse); **inserted** / **copied** / **cancelled** / **error** (brief anchor pulse + smooth fade out). Status never by color alone. | 1 |
 | FR-DOT-3 | Can be hidden (hotkey still works). | 1 |
-| FR-DOT-4 | Right-click menu on the anchor: current mode, open dashboard, pause history, hide HUD, quit (with keycap accelerators). | 2 |
-| FR-DOT-5 | [Superseded / Deprecated] Companion HUD displays zero textual transcription or elapsed time clutter; live pre-edit text is emitted directly at the target cursor via IBus, and active mode is managed via dashboard/anchor menu. | 1 |
+| FR-DOT-4 | Right-click menu on the anchor: open dashboard, pause history, hide HUD, quit. | 2 |
+| FR-DOT-5 | [Superseded / Deprecated] Companion HUD displays zero textual transcription or elapsed time clutter; live pre-edit text is emitted directly at the target cursor via IBus. | 1 |
 
 ### 4.3 Recording and audio
 
@@ -74,7 +72,7 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 |---|---|---|
 | FR-AUD-1 | Mic stream opens only on activation (no always-on mic unless wake word is enabled). | 1 |
 | FR-AUD-2 | Voice-activity detection trims leading/trailing silence before transcription. | 1 |
-| FR-AUD-3 | Auto-stop after N seconds of silence in tap mode (default 2 s); hard maximum duration (default 5 min, unlimited in long-form mode). | 2 |
+| FR-AUD-3 | Auto-stop after N seconds of silence in tap mode (default 2 s); hard maximum duration (default 5 min, 0 disables limit). | 2 |
 | FR-AUD-4 | Microphone picker; follows system default unless overridden. | 2 |
 | FR-AUD-5 | Optional noise suppression. | 2 |
 | FR-AUD-6 | Start/stop/cancel/error sound cues; can be turned off. | 1 |
@@ -87,8 +85,8 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 |---|---|---|
 | FR-ASR-1 | Offline speech recognition using an installed speech model pack. | 1 |
 | FR-ASR-2 | Model stays loaded in memory for instant start (subject to FR-MDL-5). | 1 |
-| FR-ASR-3 | Multiple speech packs installable; one active per language/mode. | 3 |
-| FR-ASR-4 | Spoken-language auto-detect when the active model supports it; otherwise fixed source language per mode. | 3 |
+| FR-ASR-3 | Multiple speech packs installable; one active ASR pack at a time (hot-swappable at runtime). | 3 |
+| FR-ASR-4 | Spoken-language auto-detect when the active model supports it; otherwise configured source language. | 3 |
 | FR-ASR-5 | Hallucination filter: drop known phantom phrases (e.g. "Thanks for watching") and output produced from silence/noise-only audio. | 1 |
 | FR-ASR-6 | Transcribe dropped audio/video files from the dashboard (and via CLI). | 2 |
 | FR-ASR-7 | Two-Tier Asynchronous Engine: Sub-10ms streaming pre-edit via `OnlineRecognizer` (Streaming Zipformer, Tier 1) coupled with concurrent clausal commit via `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` (Tier 2) executing during speech pauses (ADR-0011). | 1 |
@@ -97,7 +95,7 @@ Visual/surface authority: **Libadwaita Dark Visual System** (ADR-006, `brand-spe
 
 ### 4.5 Text processing pipeline
 
-Order: raw transcript → voice commands → dictionary/replacements → translation (optional) → AI cleanup (optional) → final text.
+Order: raw transcript → voice commands → dictionary/replacements → deterministic ITN → unified clean formatting (filler removal, repair pruning, grounding guard) → final text.
 
 | ID | Requirement | Phase |
 |---|---|---|
@@ -107,27 +105,15 @@ Order: raw transcript → voice commands → dictionary/replacements → transla
 | FR-TXT-4 | Code dictation: "camel case user name" → `userName`; also snake, kebab, pascal, constant case. | 2 |
 | FR-TXT-5 | Translation A → B via installed translation pack or single-pass Whisper translation; skipped when A = B. | 3 |
 | FR-TXT-6 | AI cleanup with a local LLM: filler removal, hallucination removal, formatting, restructure, rephrase. | 4 |
-| FR-TXT-7 | Cleanup is per-mode: **off for Plain dictation**, on for modes that need it. | 4 |
-| FR-TXT-8 | Cleanup guard: if LLM output adds content not grounded in the transcript (length/novel-word thresholds), fall back to the pre-cleanup text and flag the entry (ADR-0006). | 4 |
+| FR-TXT-7 | Always-on clean + ITN pipeline for every dictation (filler removal, sentence casing/punctuation, deterministic ITN; per-mode toggle removed). | 2 |
+| FR-TXT-8 | Cleanup guard: if cleanup output adds content not grounded in the transcript (length/novel-word thresholds), fall back to the pre-cleanup text and flag the entry (ADR-0006). | 4 |
 | FR-TXT-9 | Contextual Disambiguation & Spoken Symbol Protection: 3-token syntactic lookaround protects literal nouns ("colon cancer", "colonial period") from being converted into symbols, with eager escape ("literal colon"). | 2 |
-| FR-TXT-10 | Speech Repair Pruner: Detects conversational false-starts ("no wait", "actually no") and prunes abandoned constituent phrases in Clean and Code modes (off in Plain dictation per FR-TXT-7). | 2 |
+| FR-TXT-10 | Speech Repair Pruner: Detects conversational false-starts ("no wait", "actually no") and prunes abandoned constituent phrases across all dictation. | 2 |
 | FR-TXT-11 | Homophone Collocation Resolver: Resolves homophone collisions (their/there/they're, cache/cash) via Part-of-Speech bigrams. | 2 |
 | FR-TXT-12 | Punctuation Precedence: Spoken punctuation commands atomically supersede and replace prior prosodic marks (ADR-0009). | 2 |
 | FR-TXT-13 | Interrogative Prosody Guard: Rising pitch only maps to a question mark if verified by an interrogative lexical trigger or explicit spoken command, with silence $\ge 500\text{ ms}$; non-interrogative rises fall back to continuation clauses (ADR-0010). | 2 |
 | FR-VOC-3 | Closed-loop auto-learning dictionary: 5-second post-insertion dwell observation via IBus captures user backspace/edit deltas, storing filtered error-correction pairs into SQLite with automatic undo invalidation on Ctrl+Z (ADR-0012). | 2 |
 | FR-VOC-4 | Personalized local N-gram language model: asynchronously trains on-device bigram/trigram transition counts from accepted utterances in SQLite, rescoring Tier 2 clausal beam search to adapt to personal syntax and idioms (ADR-0012). | 2 |
-
-Built-in modes (editable, user can add more):
-
-| Mode | Cleanup | Behaviour |
-|---|---|---|
-| Plain | off | Raw + commands + dictionary. Fastest. |
-| Clean | on | Remove fillers, fix punctuation/grammar, keep wording. |
-| Email | on | Greeting/body/sign-off structure, polite tone. |
-| Notes | on | Bullet points, concise. |
-| Message | on | Casual, short. |
-| Code | off | Code dictation rules, no auto-capitalisation/punctuation. |
-| Translate → X | optional | Translation to target language X. |
 
 ### 4.6 Insertion
 
@@ -138,7 +124,7 @@ Built-in modes (editable, user can add more):
 | FR-INS-3 | If insertion fails or no text field is focused, text is copied to clipboard and the HUD shows a "copied" state (companion pill + paste keycap hint). | 1 |
 | FR-INS-4 | Paste-last hotkey re-inserts the most recent final text. | 2 |
 | FR-INS-5 | Undo-last hotkey removes the last inserted text (if focus/cursor unchanged). | 2 |
-| FR-INS-6 | Selection command mode: select text, press selection hotkey, speak an instruction ("make this formal", "translate to Hindi", "shorten") → selection replaced. | 4 |
+| FR-INS-6 | Selection command (`Ctrl+Alt+R`): select text, press selection hotkey, speak an instruction ("make this formal", "format as email", "make a bullet list", "shorten") → selection replaced. | 4 |
 | FR-INS-7 | Primary streaming method: Native IBus Input Method Engine (`org.freedesktop.IBus.Engine`) shows underlined pre-edit tokens directly at the blinking cursor in real time; commits atomically on silence pause or hotkey release. | 1 |
 | FR-INS-8 | Surrounding-text context via IBus `SetSurroundingText` dynamically determines capitalization, sentence boundaries, and word spacing without overwriting existing text. | 1 |
 | FR-INS-9 | Dual-Buffer IME Keystroke Arbitration: Physical typing during active pre-edit commits pre-edit text atomically and passes the key through without session termination; physical Backspace triggers Word-Level Rewind on active pre-edit (ADR-0007). | 1 |
@@ -150,15 +136,15 @@ Built-in modes (editable, user can add more):
 
 | ID | Requirement | Phase |
 |---|---|---|
-| FR-HIS-1 | Every utterance saved: timestamp, duration, raw transcript, final text, mode, models used, target app, language pair, insertion status. | 1 |
+| FR-HIS-1 | Every utterance saved: timestamp, duration, raw transcript, final text, models used, target app, language pair, insertion status. | 1 |
 | FR-HIS-2 | Dashboard: single window, search bar, reverse-chronological list, entry detail. | 1 |
-| FR-HIS-3 | Full-text search; filter by date, mode, app, language. | 1 / 2 |
+| FR-HIS-3 | Full-text search; filter by date, app, language. | 1 / 2 |
 | FR-HIS-4 | Entry actions: copy, re-insert, delete, toggle raw/final view. | 1 |
-| FR-HIS-5 | Optional audio retention per entry; play back and re-transcribe with a different model/mode. | 2 |
+| FR-HIS-5 | Optional audio retention per entry; play back and re-transcribe with a different model. | 2 |
 | FR-HIS-6 | Pin, tag, multi-select delete, export (Markdown, JSON, TXT). | 2 |
 | FR-HIS-7 | Retention policy: auto-delete text and/or audio after N days; pause history. | 2 |
 | FR-HIS-8 | Stats: words dictated, speaking WPM, utterance count, estimated time saved vs typing; daily/weekly view. | 2 |
-| FR-HIS-9 | Settings tab: hotkeys, mic, modes, dictionary, sounds, retention, models. | 1+ |
+| FR-HIS-9 | Settings tab: hotkeys, mic, delivery, dictionary, app profiles, sounds, retention, models. | 1+ |
 | FR-HIS-10 | Libadwaita dark window posture with Tauri CSD; fully keyboard-navigable. | 1 |
 
 ### 4.8 App context
@@ -166,7 +152,7 @@ Built-in modes (editable, user can add more):
 | ID | Requirement | Phase |
 |---|---|---|
 | FR-CTX-1 | Record the target app (app id / window class) with each entry. | 2 |
-| FR-CTX-2 | Per-app profiles: default mode per app (e.g. Slack → Message, VS Code → Code, Terminal → Plain with `Ctrl+Shift+V`). | 4 |
+| FR-CTX-2 | Per-app profiles: paste shortcut override per app (`paste_with_shift` for `Ctrl+Shift+V` vs `Ctrl+V`). | 2 |
 | FR-CTX-3 | Local screen, UI, and IDE context harvesting via AT-SPI2 accessibility tree (`org.a11y.Bus`) and directory symbol scanner for dynamic in-memory hotword biasing. | 2 |
 | FR-CTX-4 | On-screen vocabulary extractor (Wispr Flow parity): crawls active window accessibility tree and editor text to extract out-of-dictionary domain tokens, scoring and injecting them into Prefix Trie biasing within 100ms of hotkey trigger (ADR-0011). | 2 |
 
@@ -186,9 +172,9 @@ Built-in modes (editable, user can add more):
 
 | ID | Requirement | Phase |
 |---|---|---|
-| FR-CLI-1 | `narad toggle`, `narad start [--mode M]`, `narad stop`, `narad cancel`. | 1 |
+| FR-CLI-1 | `narad toggle`, `narad start`, `narad stop`, `narad cancel`. | 1 |
 | FR-CLI-2 | `narad last`, `narad history [--search Q] [--json]`. | 2 |
-| FR-CLI-3 | `narad transcribe <file> [--mode M] [--to LANG]`. | 2 |
+| FR-CLI-3 | `narad transcribe <file> [--to LANG]`. | 2 |
 | FR-CLI-4 | `narad models list/install/remove/benchmark`. | 3 |
 
 ### 4.12 Agentic Extensibility
@@ -204,8 +190,8 @@ Built-in modes (editable, user can add more):
 | ID | Metric | Target |
 |---|---|---|
 | NFR-P-1 | Hotkey → recording started (sound cue) | < 80 ms — **measured PASS** 2026-10-09: median 0.608 ms / max 0.653 ms (i5-8250U; see `spikes/hotkeys/RESULTS.md`) |
-| NFR-P-2 | Stop → text inserted, Plain mode, 5 s utterance | < 500 ms (stretch: < 300 ms) |
-| NFR-P-3 | Stop → text inserted, cleanup mode, 5 s utterance | < 3 s |
+| NFR-P-2 | Stop → text inserted (clean + ITN pipeline), 5 s utterance | < 500 ms (stretch: < 300 ms) |
+| NFR-P-3 | Stop → text inserted (with heavy extension/LLM pass), 5 s utterance | < 3 s |
 | NFR-P-4 | Idle CPU (daemon + floating HUD) | < 0.5 % |
 | NFR-P-5 | Idle RAM | ≤ loaded speech model + 150 MB; LLM only while loaded |
 | NFR-P-6 | Dashboard cold open | < 1 s |

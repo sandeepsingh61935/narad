@@ -69,7 +69,7 @@ gnome-extensions list --enabled | grep narad
 
 1. Install/symlink + enable; **log out/in** on Wayland so Shell rescans the extension.
 2. Confirm Minimalist HUD near top-right; hover idle shows `Ctrl+Alt+Space` hint.
-3. **Without daemon:** click cycles demo states; right-click opens mode popover menu.
+3. **Without daemon:** click cycles demo states; right-click opens HUD popover menu.
 4. Start daemon: `cargo run -p naradd` (session bus).
 5. Journal should show `[narad] connected to dev.narad.Daemon`.
 6. **Click** HUD → `Toggle` → listening (~140px × 36px capsule with 16-band Adwaita Blue waveform); click again → idle.
@@ -90,8 +90,8 @@ journalctl -f -o cat /usr/bin/gnome-shell
 
 | Input | Daemon present | No daemon |
 |---|---|---|
-| Primary click | `Toggle(Mode)` | Demo state cycle |
-| Right-click | Context popover menu | Mode popover menu |
+| Primary click | `Toggle()` | Demo state cycle |
+| Right-click | Context popover menu | HUD popover menu |
 | Esc while listening | `Cancel()` / `Discard()` | Local → idle |
 | Esc otherwise | Not bound | Not bound |
 | `StateChanged` / `Level` | Drive HUD / 16-band waveform | — |

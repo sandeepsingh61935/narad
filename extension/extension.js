@@ -19,7 +19,6 @@ const DEMO_STATES = [
 ];
 
 const ANCHOR_SIZE = 28;
-const DEFAULT_MODE = 'plain';
 const OUTCOME_IDLE_MS = 1200;
 
 const NUM_WAVE_BARS = 16;
@@ -36,9 +35,7 @@ const HUD_POSITION_REL = ['narad', 'hud-position.json'];
 const DaemonIfaceXml = `
 <node>
   <interface name="dev.narad.Daemon">
-    <method name="Toggle">
-      <arg type="s" direction="in" name="mode"/>
-    </method>
+    <method name="Toggle"/>
     <method name="Stop"/>
     <method name="StopAndInsert"/>
     <method name="Cancel"/>
@@ -56,7 +53,6 @@ const DaemonIfaceXml = `
     <signal name="PartialTranscript">
       <arg type="s" name="text"/>
     </signal>
-    <property name="Mode" type="s" access="readwrite"/>
     <property name="Paused" type="b" access="readwrite"/>
     <property name="HudVisible" type="b" access="readwrite"/>
     <property name="OutcomeDetail" type="s" access="read"/>
@@ -77,7 +73,6 @@ export default class NaradExtension extends Extension {
         this._grab = null;
         this._press = null;
         this._state = 'idle';
-        this._mode = DEFAULT_MODE;
         this._paused = false;
         this._daemonConnected = false;
         this._proxy = null;
@@ -91,7 +86,6 @@ export default class NaradExtension extends Extension {
         this._levelDriven = false;
         this._menu = null;
         this._menuManager = null;
-        this._modeItems = null;
         this._originalInputSource = null;
         this._inputSettings = null;
 
@@ -229,7 +223,6 @@ export default class NaradExtension extends Extension {
         this._connect(this._root, 'button-press-event', (_actor, event) => {
             const button = event.get_button();
             if (button === Clutter.BUTTON_SECONDARY) {
-                this._syncDotMenuMode();
                 this._menu.open();
                 return Clutter.EVENT_STOP;
             }
@@ -383,14 +376,6 @@ export default class NaradExtension extends Extension {
         this._daemonConnected = true;
 
         try {
-            const mode = proxy.Mode;
-            if (mode)
-                this._mode = mode;
-        } catch (_e) {
-            this._mode = DEFAULT_MODE;
-        }
-
-        try {
             this._applyHudVisible(proxy.HudVisible !== false);
         } catch (_e) {
             this._applyHudVisible(true);
@@ -427,12 +412,6 @@ export default class NaradExtension extends Extension {
                 const raw = dict.HudVisible;
                 const visible = (raw instanceof GLib.Variant) ? raw.unpack() : raw;
                 this._applyHudVisible(visible);
-            }
-            if (dict.Mode !== undefined) {
-                const raw = dict.Mode;
-                const mode = (raw instanceof GLib.Variant) ? raw.unpack() : raw;
-                if (mode)
-                    this._mode = mode;
             }
             if (dict.Paused !== undefined) {
                 const raw = dict.Paused;
@@ -552,9 +531,8 @@ export default class NaradExtension extends Extension {
 
     _onToggleClick() {
         if (this._daemonConnected && this._proxy) {
-            const mode = this._mode || DEFAULT_MODE;
-            console.log(`[narad] Toggle("${mode}")`);
-            this._proxy.ToggleRemote(mode, (_result, error) => {
+            console.log('[narad] Toggle()');
+            this._proxy.ToggleRemote((_result, error) => {
                 if (error)
                     console.warn(`[narad] Toggle failed: ${error.message}`);
             });
@@ -576,28 +554,6 @@ export default class NaradExtension extends Extension {
         this._menuManager = new PopupMenu.PopupMenuManager(this._root);
         this._menuManager.addMenu(this._menu);
 
-        const modeShortcuts = {
-            plain: 'Ctrl+Alt+1',
-            clean: 'Ctrl+Alt+2',
-            email: 'Ctrl+Alt+3',
-            bullet: 'Ctrl+Alt+4',
-            code: 'Ctrl+Alt+5',
-        };
-        this._modeItems = [];
-        for (const mode of ['plain', 'clean', 'email', 'bullet', 'code']) {
-            const item = new PopupMenu.PopupMenuItem(mode);
-            const accel = new St.Label({
-                text: modeShortcuts[mode],
-                style_class: 'narad-hud-keycap kbd',
-                x_align: Clutter.ActorAlign.END,
-                x_expand: true,
-            });
-            item.add_child(accel);
-            item.connect('activate', () => this._setModeProperty(mode));
-            this._menu.addMenuItem(item);
-            this._modeItems.push([mode, item]);
-        }
-        this._menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._menu.addAction('Open dashboard', () => this._openDashboard());
         this._pauseItem = this._menu.addAction('Pause history', () => this._onPauseHistory());
         this._syncDotMenuPause();
@@ -609,47 +565,6 @@ export default class NaradExtension extends Extension {
         if (!this._pauseItem || !this._pauseItem.label)
             return;
         this._pauseItem.label.text = this._paused ? 'Resume history' : 'Pause history';
-    }
-
-    _syncDotMenuMode() {
-        if (!this._modeItems)
-            return;
-        const current = this._mode || DEFAULT_MODE;
-        for (const [mode, item] of this._modeItems) {
-            item.setOrnament(
-                mode === current ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
-            );
-        }
-    }
-
-    _setModeProperty(mode) {
-        if (!(this._daemonConnected && this._proxy)) {
-            console.warn('[narad] set Mode failed: daemon proxy missing');
-            return;
-        }
-        Gio.DBus.session.call(
-            DAEMON_NAME,
-            DAEMON_PATH,
-            'org.freedesktop.DBus.Properties',
-            'Set',
-            new GLib.Variant('(ssv)', [
-                DAEMON_IFACE,
-                'Mode',
-                new GLib.Variant('s', mode),
-            ]),
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null,
-            (conn, result) => {
-                try {
-                    conn.call_finish(result);
-                    this._mode = mode;
-                } catch (e) {
-                    console.warn(`[narad] set Mode failed: ${e.message}`);
-                }
-            },
-        );
     }
 
     _onPauseHistory() {
@@ -1366,7 +1281,6 @@ export default class NaradExtension extends Extension {
             this._menu.destroy();
             this._menu = null;
             this._menuManager = null;
-            this._modeItems = null;
         }
         this._disconnectProxySignals();
         this._proxy = null;

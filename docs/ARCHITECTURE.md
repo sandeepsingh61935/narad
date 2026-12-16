@@ -273,16 +273,16 @@ tokens = "parakeet-tdt-0.6b-v2/tokens.txt"
 
 ```
 dev.narad.Daemon
-  Methods:  Start(mode s) · Stop() · Cancel() · Toggle(mode s)
+  Methods:  Start() · Stop() · Cancel() · Toggle()
             PasteLast() · UndoLast() · SelectionCommand()
-            Transcribe(path s, mode s, dst_lang s) → (id x)
-            History(query s, offset u, limit u) → a(...)
+            Transcribe(path s, dst_lang s) → (id x)
+            History(query s, offset u, limit u, from_day s, to_day s, app_id s, src_lang s) → a(...)
             ReinsertEntry(id x) · DeleteEntries(ids ax)
             ListModels() · SetActiveModel(type s, id s) · Benchmark()
   Signals:  StateChanged(state s)           # idle|listening|processing|error|copied
             Level(rms d)                    # ~30 Hz while listening
             EntryAdded(id x)
-  Properties: Mode s · Paused b · HudVisible b
+  Properties: Paused b · HudVisible b
 ```
 
 ## 7. Repository layout (planned)
@@ -423,10 +423,10 @@ flowchart TD
 ```
 dev.narad.Daemon
   Methods:
-    Start(mode s) · Stop() · Cancel() · Toggle(mode s)
+    Start() · Stop() · Cancel() · Toggle()
     PasteLast() · UndoLast() · SelectionCommand()
-    Transcribe(path s, mode s, dst_lang s) → (id x)
-    History(query s, offset u, limit u) → a(...)
+    Transcribe(path s, dst_lang s) → (id x)
+    History(query s, offset u, limit u, from_day s, to_day s, app_id s, src_lang s) → a(...)
     ReinsertEntry(id x) · DeleteEntries(ids ax)
     ListModels() · SetActiveModel(type s, id s) · Benchmark()
     SetSurroundingText(before s, after s)
@@ -436,11 +436,11 @@ dev.narad.Daemon
     PartialTranscript(partial s)    # Emitted per 50ms chunk for HUD preview
     EntryAdded(id x)
   Properties:
-    Mode s · Paused b · HudVisible b · ActiveEngine s · TargetLanguage s
+    Paused b · HudVisible b · ActiveEngine s · TargetLanguage s
 
 dev.narad.Mcp (Local Model Context Protocol Server)
   Tools:
-    narad_dictate(action: "start"|"stop"|"cancel", mode?: string)
+    narad_dictate(action: "start"|"stop"|"cancel")
     narad_get_history(query?: string, limit?: number)
     narad_add_vocabulary(spoken: string, written: string)
     narad_switch_model(model_id: string)

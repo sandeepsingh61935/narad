@@ -10,7 +10,7 @@
 //! `Transcribe` (FR-ASR-6),
 //! `ListModels`, `SetActiveModel`, `Benchmark` (FR-MDL-1, FR-MDL-10).
 //! Signals: `StateChanged`, `Level`, `EntryAdded`, `ActiveModelChanged`.
-//! Properties: `Mode` (writable), `Paused` (writable), `HudVisible` (writable), `ActiveEngine`.
+//! Properties: `Paused` (writable), `HudVisible` (writable), `ActiveEngine`.
 
 pub const SERVICE_NAME: &str = "dev.narad.Daemon";
 pub const OBJECT_PATH: &str = "/dev/narad/Daemon";
@@ -109,10 +109,10 @@ mod tests {
     }
 
     #[test]
-    fn mode_is_writable_on_the_daemon_proxy() {
+    fn start_and_toggle_are_on_the_daemon_proxy() {
         async fn assert_sig(proxy: &DaemonProxy<'_>) {
-            let _ = proxy.set_mode("code").await;
-            let _ = proxy.mode().await;
+            let _ = proxy.start().await;
+            let _ = proxy.toggle().await;
         }
         let _ = assert_sig;
     }
@@ -121,9 +121,7 @@ mod tests {
     fn read_audio_and_retranscribe_are_on_the_daemon_proxy() {
         async fn assert_sig(proxy: &DaemonProxy<'_>) {
             let _ = proxy.read_audio(1).await;
-            let _ = proxy
-                .retranscribe(1, "email", "parakeet-ctc-110m-int8")
-                .await;
+            let _ = proxy.retranscribe(1, "parakeet-ctc-110m-int8").await;
         }
         let _ = assert_sig;
     }
@@ -165,10 +163,7 @@ mod tests {
     #[test]
     fn transcribe_is_on_the_daemon_proxy() {
         async fn assert_sig(proxy: &DaemonProxy<'_>) {
-            let id: i64 = proxy
-                .transcribe("/tmp/clip.wav", "plain", "")
-                .await
-                .expect("id");
+            let id: i64 = proxy.transcribe("/tmp/clip.wav", "").await.expect("id");
             let _ = id;
         }
         let _ = assert_sig;

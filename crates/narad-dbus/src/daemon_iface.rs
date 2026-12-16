@@ -24,7 +24,7 @@ use zbus::proxy;
     default_path = "/dev/narad/Daemon"
 )]
 pub trait Daemon {
-    async fn start(&self, mode: &str) -> zbus::Result<()>;
+    async fn start(&self) -> zbus::Result<()>;
 
     async fn stop(&self) -> zbus::Result<()>;
 
@@ -36,9 +36,9 @@ pub trait Daemon {
     /// Discard current streaming dictation without inserting or saving to history.
     async fn discard(&self) -> zbus::Result<()>;
 
-    async fn toggle(&self, mode: &str) -> zbus::Result<()>;
+    async fn toggle(&self) -> zbus::Result<()>;
 
-    /// Selection command mode (FR-INS-6): transforms current selection with spoken instruction.
+    /// Selection command (FR-INS-6): transforms current selection with spoken instruction.
     async fn selection_command(&self) -> zbus::Result<()>;
 
     /// List or search history. Empty filter strings are omitted (FR-HIS-3).
@@ -52,7 +52,6 @@ pub trait Daemon {
         limit: u32,
         from_day: &str,
         to_day: &str,
-        mode: &str,
         app_id: &str,
         src_lang: &str,
     ) -> zbus::Result<Vec<HistoryEntry>>;
@@ -77,13 +76,13 @@ pub trait Daemon {
     async fn read_audio(&self, id: i64) -> zbus::Result<Vec<u8>>;
 
     /// New history row from the source audio. Does not paste. Allowed while paused.
-    async fn retranscribe(&self, id: i64, mode: &str, model_id: &str) -> zbus::Result<i64>;
+    async fn retranscribe(&self, id: i64, model_id: &str) -> zbus::Result<i64>;
 
     /// Transcribe one audio or video file. Does not paste or copy.
     ///
-    /// Empty `mode` uses the session mode. Empty `dst_lang` stays English.
-    /// A non-empty `dst_lang` is an error. Returns the new history id.
-    async fn transcribe(&self, path: &str, mode: &str, dst_lang: &str) -> zbus::Result<i64>;
+    /// Empty `dst_lang` stays English. A non-empty `dst_lang` is an error.
+    /// Returns the new history id.
+    async fn transcribe(&self, path: &str, dst_lang: &str) -> zbus::Result<i64>;
 
     /// Set one row's pin. A missing row is an error and changes nothing.
     async fn set_pinned(&self, id: i64, pinned: bool) -> zbus::Result<()>;
@@ -123,14 +122,6 @@ pub trait Daemon {
     /// Live streaming partial transcript update.
     #[zbus(signal)]
     fn partial_transcript(&self, text: &str) -> zbus::Result<()>;
-
-    /// Session mode for the next utterance. Writable; proxy exposes `set_mode`.
-    /// The daemon accepts `plain`, `email`, `bullet`, and `code` only.
-    #[zbus(property)]
-    fn mode(&self) -> zbus::Result<String>;
-
-    #[zbus(property)]
-    fn set_mode(&self, value: &str) -> zbus::Result<()>;
 
     /// When true, a finished dictation still pastes but writes no history row
     /// and emits no `EntryAdded` (FR-HIS-7). Explicit transcribe and re-insert

@@ -105,6 +105,8 @@ struct SessionRuntime {
     harvest_screen_terms: Vec<String>,
     /// Window-title tokens from the latest harvest (WINDOW_TITLE_BOOST).
     harvest_title_terms: Vec<String>,
+    /// Latest uncommitted streaming hypothesis for incomplete-clause silence grace.
+    latest_partial: String,
 }
 
 struct PipelineInner {
@@ -297,6 +299,7 @@ impl PipelineHandle {
                     clause_start_sample: 0,
                     harvest_screen_terms: Vec::new(),
                     harvest_title_terms: Vec::new(),
+                    latest_partial: String::new(),
                 }),
                 store: Mutex::new(store),
                 asr: Mutex::new(asr_arc),
@@ -1736,6 +1739,7 @@ impl PipelineHandle {
             }
             st.clausal_commits.clear();
             st.clause_start_sample = 0;
+            st.latest_partial.clear();
             if let Ok(mut ledger) = self.inner.commit_ledger.lock() {
                 ledger.reset();
             }
@@ -1893,9 +1897,14 @@ impl PipelineHandle {
         let Some(limit) = configured_timeout(secs) else {
             return;
         };
+        let grace_limit = if continuous {
+            None
+        } else {
+            Some(INCOMPLETE_CLAUSE_SILENCE_GRACE)
+        };
         let handle = self.clone();
         tokio::spawn(async move {
-            let mut watch = SilenceWatch::new(Some(limit), Instant::now());
+            let mut watch = SilenceWatch::with_grace(Some(limit), Instant::now(), grace_limit);
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -1904,11 +1913,12 @@ impl PipelineHandle {
                     break;
                 };
                 watch.scanned = poll.end;
-                if watch.observe(
+                if watch.observe_with_partial(
                     Instant::now(),
                     &poll.fresh,
                     audio::TARGET_SAMPLE_RATE,
                     poll.awaiting_hold,
+                    &poll.latest_partial,
                 ) {
                     info!(
                         silence_secs = limit.as_secs(),
@@ -1935,7 +1945,15 @@ impl PipelineHandle {
             fresh,
             end,
             awaiting_hold: st.awaiting_hold_release,
+            latest_partial: st.latest_partial.clone(),
         })
+    }
+
+    fn set_latest_partial(&self, partial: &str) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.latest_partial.clear();
+            st.latest_partial.push_str(partial);
+        }
     }
 
     fn clear_hold_gate(&self) {
@@ -2139,6 +2157,7 @@ impl PipelineHandle {
                     }
                     current_hypothesis.clear();
                     last_partial.clear();
+                    handle.set_latest_partial("");
                     handle.emit_live_preedit("").await;
                 }
 
@@ -2185,6 +2204,7 @@ impl PipelineHandle {
                             current_hypothesis = partial.clone();
                             if partial != last_partial {
                                 last_partial = partial.clone();
+                                handle.set_latest_partial(&partial);
                                 handle.emit_partial_transcript(&partial).await;
                                 if live_streaming {
                                     handle
@@ -2203,6 +2223,7 @@ impl PipelineHandle {
                                 if !partial.is_empty() && partial != last_partial {
                                     current_hypothesis = partial.clone();
                                     last_partial = partial.clone();
+                                    handle.set_latest_partial(&partial);
                                     handle.emit_partial_transcript(&partial).await;
                                     if live_streaming {
                                         handle
@@ -2276,17 +2297,25 @@ impl PipelineHandle {
                         prosody_tracker.reset();
                         current_hypothesis.clear();
                         last_partial.clear();
+                        handle.set_latest_partial("");
                     } else {
                         current_hypothesis = subsequent.clone();
                         last_partial = subsequent.clone();
+                        handle.set_latest_partial(&subsequent);
                         handle
                             .emit_streaming_partial_update(&subsequent, fallback_strategy)
                             .await;
                     }
                 } else if !current_hypothesis.trim().is_empty() {
+                    let incomplete_boundary =
+                        crate::cleanup::ends_with_incomplete_clause_boundary(&current_hypothesis);
                     if has_tier2 {
                         let turn_samples = scanned.saturating_sub(handle.clause_start_sample());
-                        let turn_pause = Duration::from_millis(crate::vad::TURN_PAUSE_THRESHOLD_MS);
+                        let turn_pause = Duration::from_millis(if incomplete_boundary {
+                            crate::vad::TURN_PAUSE_THRESHOLD_MS + 400
+                        } else {
+                            crate::vad::TURN_PAUSE_THRESHOLD_MS
+                        });
                         if turn_samples >= MAX_SINGLE_PASS_TURN_SAMPLES && silence_dur >= turn_pause {
                             if let Some((pcm, _start, end, has_overlap)) =
                                 handle.copy_clause_pcm_with_overlap(scanned, LEFT_OVERLAP_SAMPLES)
@@ -2334,6 +2363,7 @@ impl PipelineHandle {
                                         prosody_tracker.reset();
                                         current_hypothesis.clear();
                                         last_partial.clear();
+                                        handle.set_latest_partial("");
                                     }
                                     None => {
                                         if already_typed {
@@ -2348,6 +2378,7 @@ impl PipelineHandle {
                                             prosody_tracker.reset();
                                             current_hypothesis.clear();
                                             last_partial.clear();
+                                            handle.set_latest_partial("");
                                         } else {
                                             warn!(
                                                 "Tier-2 long-turn chunk commit failed or skipped; retaining pre-edit and clause cursor"
@@ -2357,7 +2388,11 @@ impl PipelineHandle {
                                 }
                             }
                         }
-                    } else if is_endpoint || silence_dur >= pause_threshold {
+                    } else if if incomplete_boundary {
+                        silence_dur >= pause_threshold.max(Duration::from_millis(700))
+                    } else {
+                        is_endpoint || silence_dur >= pause_threshold
+                    } {
                         // Single-pass streaming commit on endpoint or pause (no offline Tier-2 wait).
                         let already_typed = !handle.live_preedit_supported()
                             && fallback_strategy == FallbackTypingStrategy::LocalAgreement;
@@ -2385,6 +2420,7 @@ impl PipelineHandle {
                         prosody_tracker.reset();
                         current_hypothesis.clear();
                         last_partial.clear();
+                        handle.set_latest_partial("");
                     }
                 }
             }
@@ -2448,6 +2484,7 @@ impl PipelineHandle {
             st.selection_context = None;
             st.clausal_commits.clear();
             st.clause_start_sample = 0;
+            st.latest_partial.clear();
             st.capture.take()
         };
         drop(capture);
@@ -3052,10 +3089,13 @@ impl PipelineHandle {
 
         let replacements = phrase_table(&self.inner.config.replacements);
         let vocabulary = phrase_table(&self.inner.config.vocabulary);
-        let pre_cleanup = crate::text::apply_commands_replacements_then_vocabulary(
+        let enable_itn = !effective_mode.eq_ignore_ascii_case("plain")
+            && !effective_mode.eq_ignore_ascii_case("code");
+        let pre_cleanup = crate::text::apply_commands_replacements_vocab_and_itn(
             effective_raw,
             &replacements,
             &vocabulary,
+            enable_itn,
         );
         let mut cleanup_res = crate::cleanup::apply_cleanup(&pre_cleanup, effective_mode);
         if effective_mode.eq_ignore_ascii_case("code") {
@@ -3887,10 +3927,14 @@ fn configured_timeout(secs: u32) -> Option<Duration> {
     }
 }
 
+/// Hard cap on the single incomplete-clause grace extension in tap auto-stop mode.
+const INCOMPLETE_CLAUSE_SILENCE_GRACE: Duration = Duration::from_millis(1000);
+
 struct SilencePoll {
     fresh: Vec<f32>,
     end: usize,
     awaiting_hold: bool,
+    latest_partial: String,
 }
 
 /// Time since the last energy-VAD speech frame. Fires only when not awaiting hold release.
@@ -3899,33 +3943,73 @@ struct SilenceWatch {
     last_speech: Instant,
     pending: Vec<f32>,
     scanned: usize,
+    grace_limit: Option<Duration>,
+    grace_used: bool,
 }
 
 impl SilenceWatch {
+    #[cfg(test)]
     fn new(limit: Option<Duration>, now: Instant) -> Self {
+        Self::with_grace(limit, now, None)
+    }
+
+    fn with_grace(limit: Option<Duration>, now: Instant, grace_limit: Option<Duration>) -> Self {
         Self {
             limit,
             last_speech: now,
             pending: Vec::new(),
             scanned: 0,
+            grace_limit,
+            grace_used: false,
         }
     }
 
-    /// `fresh` is audio appended since the previous poll. Speech on the shared energy gate resets the clock.
+    /// Observe fresh PCM without partial text (delegates with empty partial).
+    #[allow(dead_code)]
     fn observe(&mut self, now: Instant, fresh: &[f32], rate: i32, awaiting_hold: bool) -> bool {
+        self.observe_with_partial(now, fresh, rate, awaiting_hold, "")
+    }
+
+    /// `fresh` is audio appended since the previous poll. Speech on the shared energy gate
+    /// resets the clock; trailing incomplete clauses receive a single bounded grace window.
+    fn observe_with_partial(
+        &mut self,
+        now: Instant,
+        fresh: &[f32],
+        rate: i32,
+        awaiting_hold: bool,
+        latest_partial: &str,
+    ) -> bool {
         self.pending.extend_from_slice(fresh);
         let frame = audio::speech_frame_len(rate);
         if frame > 0 && self.pending.len() >= frame {
             let usable = self.pending.len() - (self.pending.len() % frame);
             if audio::contains_speech(&self.pending[..usable], rate) {
                 self.last_speech = now;
+                self.grace_used = false;
             }
             self.pending.drain(..usable);
         }
-        match self.limit {
-            Some(limit) if !awaiting_hold && elapsed_since(now, self.last_speech) >= limit => true,
-            _ => false,
+        let Some(limit) = self.limit else {
+            return false;
+        };
+        if awaiting_hold {
+            return false;
         }
+        let elapsed = elapsed_since(now, self.last_speech);
+        if elapsed < limit {
+            return false;
+        }
+        if let Some(grace) = self.grace_limit {
+            if !self.grace_used && crate::cleanup::ends_with_incomplete_clause_boundary(latest_partial)
+            {
+                self.grace_used = true;
+            }
+            if self.grace_used && elapsed < limit + grace {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -5069,6 +5153,98 @@ mod tests {
         assert!(!continuous_watch.observe(t0 + Duration::from_secs(29), &quiet, rate, false));
         // 30s unattended silence triggers safety cutoff
         assert!(continuous_watch.observe(t0 + Duration::from_secs(30), &quiet, rate, false));
+    }
+
+    #[test]
+    fn incomplete_clause_boundary_grants_bounded_tap_grace_and_resets_on_speech() {
+        let t0 = Instant::now();
+        let rate = audio::TARGET_SAMPLE_RATE;
+        let quiet = quiet_frame();
+        let mut watch = SilenceWatch::with_grace(
+            configured_timeout(2),
+            t0,
+            Some(INCOMPLETE_CLAUSE_SILENCE_GRACE),
+        );
+
+        // Trailing conjunction "because" delays tap auto-stop past 2s up to 3s cap.
+        assert!(!watch.observe_with_partial(
+            t0 + Duration::from_secs(2),
+            &quiet,
+            rate,
+            false,
+            "I left early because",
+        ));
+        assert!(!watch.observe_with_partial(
+            t0 + Duration::from_millis(2_900),
+            &quiet,
+            rate,
+            false,
+            "I left early because",
+        ));
+        assert!(watch.observe_with_partial(
+            t0 + Duration::from_secs(3),
+            &quiet,
+            rate,
+            false,
+            "I left early because",
+        ));
+
+        // Speech resumes before grace expires -> clock & grace both reset.
+        let mut resumed = SilenceWatch::with_grace(
+            configured_timeout(2),
+            t0,
+            Some(INCOMPLETE_CLAUSE_SILENCE_GRACE),
+        );
+        assert!(!resumed.observe_with_partial(
+            t0 + Duration::from_secs(2),
+            &quiet,
+            rate,
+            false,
+            "send it to,",
+        ));
+        assert!(!resumed.observe_with_partial(
+            t0 + Duration::from_millis(2_500),
+            &speech_frame(),
+            rate,
+            false,
+            "send it to, Bob.",
+        ));
+        // Complete clause ends cleanly right at 2s (t = 4.5s) without extra grace.
+        assert!(resumed.observe_with_partial(
+            t0 + Duration::from_millis(4_500),
+            &quiet,
+            rate,
+            false,
+            "send it to, Bob.",
+        ));
+    }
+
+    #[test]
+    fn accepted_transcript_applies_itn_in_cleanup_modes_and_skips_plain_and_code() {
+        let (_dir, pipe) = test_pipe();
+
+        let plain = pipe
+            .accepted_transcript("pay twenty five dollars at three thirty p.m.", "plain")
+            .expect("plain accepted");
+        assert_eq!(plain.text, "pay twenty five dollars at three thirty p.m.");
+        assert!(!plain.flagged);
+
+        let clean_time = pipe
+            .accepted_transcript("pay twenty five dollars at three thirty p.m.", "clean")
+            .expect("clean time accepted");
+        assert_eq!(clean_time.text, "Pay $25 at 3:30 PM.");
+        assert!(!clean_time.flagged, "GroundingGuard must accept post-ITN tokens");
+
+        let clean = pipe
+            .accepted_transcript("um grow revenue by twelve point five percent period", "clean")
+            .expect("clean accepted");
+        assert_eq!(clean.text, "Grow revenue by 12.5%.");
+        assert!(!clean.flagged, "GroundingGuard must accept post-ITN tokens");
+
+        let code = pipe
+            .accepted_transcript("port twenty five", "code")
+            .expect("code accepted");
+        assert_eq!(code.text, "port twenty five");
     }
 
     #[test]

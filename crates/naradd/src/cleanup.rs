@@ -508,7 +508,7 @@ const REPAIR_PATTERNS: &[&str] = &[
     "no wait",
 ];
 
-const CLAUSAL_BOUNDARY_WORDS: &[&str] = &[
+pub(crate) const CLAUSAL_BOUNDARY_WORDS: &[&str] = &[
     // Prepositions
     "at", "in", "on", "for", "to", "from", "with", "by", "about",
     "into", "through", "over", "under", "between", "during", "before",
@@ -526,6 +526,28 @@ const CLAUSAL_BOUNDARY_WORDS: &[&str] = &[
     "prefer", "bring", "buy", "order", "visit", "find", "go", "come",
     "say", "tell", "think", "thought", "wrote", "write", "read", "set",
 ];
+
+/// True when `text` ends with a comma or an incomplete preposition/conjunction/verb token,
+/// indicating the speaker likely paused mid-clause rather than finished an utterance.
+pub(crate) fn ends_with_incomplete_clause_boundary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with(',') {
+        return true;
+    }
+    if trimmed.ends_with(['.', '?', '!']) {
+        return false;
+    }
+    let Some(last) = trimmed.split_whitespace().last() else {
+        return false;
+    };
+    let core = last
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+        .to_ascii_lowercase();
+    !core.is_empty() && CLAUSAL_BOUNDARY_WORDS.contains(&core.as_str())
+}
 
 fn split_last_sentence_boundary(left: &str) -> (&str, &str) {
     let chars: Vec<(usize, char)> = left.char_indices().collect();

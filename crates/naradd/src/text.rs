@@ -46,6 +46,49 @@ pub fn apply_commands_replacements_then_vocabulary(
     render(&replace_words(after_replacements, vocabulary))
 }
 
+/// Commands, then replacements, then vocabulary, then deterministic ITN on unprotected word spans.
+/// Replacement outputs, case-styled code identifiers, and `"literal"`/`"word"` escapes stay verbatim.
+pub fn apply_commands_replacements_vocab_and_itn(
+    raw: &str,
+    replacements: &[Replacement],
+    vocabulary: &[Replacement],
+    enable_itn: bool,
+) -> String {
+    let after_commands = parse_events(raw);
+    let after_replacements = replace_words(after_commands, replacements);
+    let mut after_vocab = replace_words(after_replacements, vocabulary);
+    if enable_itn {
+        after_vocab = apply_itn_to_events(after_vocab);
+    }
+    render(&after_vocab)
+}
+
+fn apply_itn_to_events(events: Vec<Event>) -> Vec<Event> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut word_run: Vec<String> = Vec::new();
+    let flush_run = |run: &mut Vec<String>, out: &mut Vec<Event>| {
+        if run.is_empty() {
+            return;
+        }
+        let refs: Vec<&str> = run.iter().map(String::as_str).collect();
+        for norm in crate::itn::normalize_words(&refs) {
+            out.push(Event::Word(norm));
+        }
+        run.clear();
+    };
+    for ev in events {
+        match ev {
+            Event::Word(w) => word_run.push(w),
+            other => {
+                flush_run(&mut word_run, &mut out);
+                out.push(other);
+            }
+        }
+    }
+    flush_run(&mut word_run, &mut out);
+    out
+}
+
 /// Determines if candidate punctuation word appears in a literal context
 /// (e.g. "colon cancer", "colonial period", "100 meter dash") based on
 /// 3-token left and right syntactic lookaround.
@@ -542,13 +585,13 @@ fn parse_events(raw: &str) -> Vec<Event> {
             }
             events.push(Event::Boundary);
             if i > start {
-                events.push(Event::Word(restyle(&tokens[start..i], style)));
+                events.push(Event::Literal(restyle(&tokens[start..i], style)));
             }
             continue;
         }
 
-        // Eager escape: if preceded by "literal" or "word", suppress command conversion
-        // and emit the command words literally.
+        // Eager escape: if preceded by "literal" or "word", suppress command or ITN conversion
+        // and emit the escaped span literally.
         let lower = tokens[i].to_ascii_lowercase();
         if (lower == "literal" || lower == "word") && i + 1 < tokens.len() {
             if let Some((_cmd, width)) = command_at(&tokens, i + 1) {
@@ -556,6 +599,23 @@ fn parse_events(raw: &str) -> Vec<Event> {
                     events.push(Event::Word(tokens[i + 1 + k].to_string()));
                 }
                 i += 1 + width;
+                continue;
+            }
+            if crate::itn::is_literal_number_start(tokens[i + 1]) {
+                let mut j = i + 1;
+                while j < tokens.len()
+                    && command_at(&tokens, j).is_none()
+                    && case_style_at(&tokens, j).is_none()
+                    && crate::itn::is_literal_number_continuation(tokens[j])
+                {
+                    let tok = tokens[j];
+                    events.push(Event::Literal(tok.to_string()));
+                    j += 1;
+                    if matches!(tok.chars().last(), Some('.' | ',' | '?' | '!' | ';' | ':')) {
+                        break;
+                    }
+                }
+                i = j;
                 continue;
             }
         }
@@ -1260,5 +1320,82 @@ mod tests {
         assert_eq!(extract_standalone_punctuation("Exclamation mark!"), Some("!"));
         assert_eq!(extract_standalone_punctuation("literal question mark"), None);
         assert_eq!(extract_standalone_punctuation("hello question mark"), None);
+    }
+
+    #[test]
+    fn deterministic_itn_respects_commands_replacements_escapes_and_code_mode() {
+        let replacements = [pair("big sale", "Big Sale"), pair("twenty four seven", "24/7")];
+        let vocab = [pair("project x", "Project X")];
+
+        // Currency, decimal, percentage, time, trailing punctuation preserved
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "total is twenty five dollars and fifty cents period",
+                &replacements,
+                &vocab,
+                true,
+            ),
+            "total is $25.50."
+        );
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "meet at three thirty p.m. for five percent off",
+                &replacements,
+                &vocab,
+                true,
+            ),
+            "meet at 3:30 PM for 5% off"
+        );
+
+        // User snippets run before ITN and stay verbatim (`Event::Literal`)
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "open twenty four seven for project x costing twenty five dollars.",
+                &replacements,
+                &vocab,
+                true,
+            ),
+            "open 24/7 for Project X costing $25."
+        );
+
+        // Escapes suppress ITN on following numeric span, resume after boundary
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "literal five dollars. next cost is twenty five dollars.",
+                &[],
+                &[],
+                true,
+            ),
+            "five dollars. next cost is $25."
+        );
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "word twenty five new line thirty",
+                &[],
+                &[],
+                true,
+            ),
+            "twenty five\n30"
+        );
+
+        // Code mode skips ITN cleanly; case phrases stay untouched even when ITN is enabled
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "camel case port twenty five new line twenty five",
+                &[],
+                &[],
+                false,
+            ),
+            "portTwentyFive\ntwenty five"
+        );
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "camel case port twenty five new line twenty five",
+                &[],
+                &[],
+                true,
+            ),
+            "portTwentyFive\n25"
+        );
     }
 }

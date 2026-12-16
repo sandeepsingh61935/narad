@@ -37,11 +37,6 @@ test("right-click opens the dot menu and does not hide", () => {
   assert.match(branch, /_menu\.open\(/);
 
   const literals = [
-    "plain",
-    "clean",
-    "email",
-    "bullet",
-    "code",
     "Open dashboard",
     "Pause history",
     "Hide HUD",
@@ -52,9 +47,14 @@ test("right-click opens the dot menu and does not hide", () => {
   for (const literal of literals)
     assert.ok(extensionSource.includes(literal), `missing ${literal}`);
   assert.equal(extensionSource.includes("systemctl --user disable"), false);
+  assert.equal(
+    /<property name="Mode"/.test(extensionSource),
+    false,
+    "extension must not declare deprecated Mode D-Bus property",
+  );
   assert.match(
     extensionSource,
-    /<property name="Mode" type="s" access="readwrite"\/>/,
+    /<method name="Toggle"\/>/,
   );
   assert.match(
     extensionSource,
@@ -62,18 +62,10 @@ test("right-click opens the dot menu and does not hide", () => {
   );
 });
 
-test("right-click menu includes keycap accelerators for modes", () => {
-  assert.match(extensionSource, /Ctrl\+Alt\+1/);
-  assert.match(extensionSource, /Ctrl\+Alt\+2/);
-  assert.match(extensionSource, /Ctrl\+Alt\+3/);
-  assert.match(extensionSource, /Ctrl\+Alt\+4/);
-  assert.match(extensionSource, /Ctrl\+Alt\+5/);
-  assert.match(extensionSource, /narad-hud-keycap/);
-});
-
-test("clean mode is in right-click menu with accelerator and selection mode is supported", () => {
-  assert.match(extensionSource, /clean:\s*'Ctrl\+Alt\+2'/);
-  assert.match(extensionSource, /'plain',\s*'clean',\s*'email',\s*'bullet',\s*'code'/);
+test("right-click menu omits dictation mode accelerators and keeps selection command", () => {
+  assert.equal(/Ctrl\+Alt\+[1-5]/.test(extensionSource), false);
+  assert.equal(extensionSource.includes("_modeItems"), false);
+  assert.equal(extensionSource.includes("_setModeProperty"), false);
   assert.match(extensionSource, /<method name="SelectionCommand"\/>/);
 });
 

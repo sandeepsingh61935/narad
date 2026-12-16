@@ -1,10 +1,8 @@
 # Narad dashboard
 
-Tauri v2 + SvelteKit (SPA) History shell. Thin client over the `naradd` session D-Bus API (`dev.narad.Daemon`).
+Tauri v2 + SvelteKit (SPA) desktop shell. Thin client over the `naradd` session D-Bus API (`dev.narad.Daemon`).
 
-Phase 1 slice: History list + search, entry detail, copy / re-insert / delete, raw↔final toggle
-(`list_history` → `History`, `reinsert_entry` → `ReinsertEntry`, `delete_entries` → `DeleteEntries`).
-Stats, Models, Settings, and model downloads are out of scope here.
+Includes master-detail History, Stats, speech Models catalog/downloads, HUD preview, and Settings (Hotkeys, Audio, Profiles, Dictionary, Privacy, About).
 
 ## Prerequisites
 

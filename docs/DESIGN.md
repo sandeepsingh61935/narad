@@ -63,7 +63,7 @@ Narad packages offline fonts directly into the application distribution, ensurin
 
 ## 4. Raycast-Style Floating HUD (Primary Surface)
 
-The primary surface is an always-on-top GNOME Shell companion overlay (`Main.layoutManager.addChrome`). When idle, it rests as an unobtrusive 28px circular anchor. When dictating or processing, it expands smoothly into a Raycast-style floating pill displaying microphone level, waveform bars, elapsed time, mode, and insertion feedback.
+The primary surface is an always-on-top GNOME Shell companion overlay (`Main.layoutManager.addChrome`). When idle, it rests as an unobtrusive 28px circular anchor. When dictating or processing, it expands smoothly into a Raycast-style floating pill displaying microphone level, waveform bars, and state/outcome feedback.
 
 ### HUD State Machine
 
@@ -122,7 +122,6 @@ Narad adheres to a strict keyboard-first posture. Every primary action displays 
 - **Selection Command:** `Ctrl+Alt+R` (speak instruction on selected text)
 - **Paste Last Transcription:** `Ctrl+Alt+V`
 - **Undo Last Insertion:** `Ctrl+Alt+Z`
-- **Mode Quick Switch:** `Ctrl+Alt+1..9`
 
 ### Master-Detail History Navigation
 

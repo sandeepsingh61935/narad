@@ -42,9 +42,9 @@ _Avoid_: Draft text, dirty transcript, initial speech, raw audio
 The processed text inserted into the target application or copied to the clipboard after voice commands, dictionary corrections, translation, and AI cleanup.
 _Avoid_: Output text, result string, transcribed message, delivered text
 
-**Mode**:
-A named pipeline configuration preset (such as Plain, Clean, Email, Notes, Message, or Code) specifying formatting rules, cleanup prompts, and translation settings.
-_Avoid_: Profile, preset, template, channel
+**Mode** _(removed)_:
+Previously a named dictation preset (`plain`, `clean`, `email`, `bullet`, `code`). Dictation now runs exclusively through a unified clean + deterministic ITN pipeline; `entries.mode` retains `"clean"` for SQLite schema compatibility.
+_Avoid_: Dictation preset, active mode, mode selector
 
 **Model Pack**:
 A locally installable on-device directory containing weights, tokenizer, and manifest for speech recognition (ASR), translation (MT), cleanup (LLM), or wake-word detection (KWS).
@@ -77,7 +77,7 @@ A spoken prefix (such as "literal" or "word") that immediately strips the prefix
 _Avoid_: Force literal, escape command
 
 **Speech Repair**:
-A conversational false-start where the speaker backtracks using verbal markers ("no wait", "actually no") to correct their utterance. Active in Clean and Code modes to excise false starts; bypassed in Plain mode to preserve literal verbatim speech.
+A conversational false-start where the speaker backtracks using verbal markers ("no wait", "actually no") to correct their utterance, pruned across the unified clean + ITN pipeline.
 _Avoid_: Scratch that, mistake correction
 
 **Constituent Phrase Scope**:
@@ -116,8 +116,8 @@ _Avoid_: Paste delay, restore sleep, clipboard timeout
 The deterministic rule whereby an explicit spoken punctuation command atomically supersedes and overwrites any prior tentatively placed prosodic mark on the preceding token.
 _Avoid_: Punctuation override, mark priority
 
-**In-Stream Mode Transition**:
-A spoken mode change event ("code mode", "email mode") that triggers an immediate clause commit of prior speech under the outgoing mode before formatting subsequent speech under the incoming mode.
+**In-Stream Mode Transition** _(removed)_:
+Previously a spoken mode change event ("code mode", "email mode"); removed along with dictation presets in favor of the single unified clean + ITN pipeline.
 _Avoid_: Dynamic mode switch, mid-sentence mode
 
 **Grounding Guard**:

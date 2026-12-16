@@ -38,7 +38,7 @@ Everything runs on-device. The only network use is an explicit, user-initiated m
 - Local-only; near-zero idle CPU; memory bounded and user-controllable.
 - Hold vs tap dictation; Esc cancels; clipboard fallback when no text field focused.
 - Floating HUD states: idle (compact 28px anchor); listening (expanded 140px 16-band vocal frequency response waveform); processing (gentle wave pulse); inserted/copied/cancelled/error outcome pulse. Zero text clutter.
-- Dashboard is the archive and control room. Phase 2 shows History, Stats, and Settings. Models waits for Phase 3. The cleanup mode editor waits for Phase 4.
+- Dashboard is the archive and control room. Phase 2 shows History, Stats, and Settings. Models ships in Phase 3. Local LLM cleanup waits for Phase 4 (all dictation uses the unified clean + deterministic ITN pipeline).
 
 ## Brand Commitments
 

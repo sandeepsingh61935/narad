@@ -12,7 +12,7 @@ A phase is not “all daemon work, then a UI pass.” The HUD and the dashboard 
    - `distill`, then `critique`, then `audit`
    - `clarify` when the labels are the defect
    - `harden` when empty, error, or permission states are the defect
-   - `shape` once, before beat 1, only for a surface this phase introduces (the Phase 3 catalog, the Phase 4 mode editor)
+   - `shape` once, before beat 1, only for a surface this phase introduces (the Phase 3 catalog, the Phase 4 AI cleanup surface)
    - `bolder`, `delight`, and `overdrive` are out of scope for Narad
 
 Impeccable’s web detector and `live` apply to dashboard Svelte. The HUD is the GNOME extension; review it against DESIGN §3, not the HTML detector.

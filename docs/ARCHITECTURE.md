@@ -18,11 +18,11 @@ Companion to [REQUIREMENTS.md](REQUIREMENTS.md).
  │  Hotkeys ── xdg-desktop-portal GlobalShortcuts                        │
  │  Audio   ── PipeWire capture → resample 16 kHz mono → 50ms chunks     │
  │  Pipeline:                                                            │
- │   ├─ VAD: Silero VAD + continuous silence failsafe                    │
- │   ├─ ASR: Polymorphic NaradAsrEngine (Online Zipformer / Chunked      │
- │   │       Moonshine & Whisper / Direct Lang A→B Translation)          │
+ │   ├─ VAD: Silero VAD + incomplete-clause pause grace + silence failsafe │
+ │   ├─ ASR: Trait-split TwoTierAsrEngine (Streaming Zipformer / Chunked     │
+ │   │       Parakeet & Whisper / Direct Translation; .ort/.onnx/.nnef)     │
  │   ├─ Context: AT-SPI2 screen inspector + IDE symbols + surrounding txt│
- │   ├─ Text: Zero-latency rules, commands, replacements, cleanup guard  │
+ │   ├─ Text: Commands, replacements, deterministic ITN, unified clean     │
  │   └─ Insert:                                                          │
  │       ├─ Primary: Native IBus Engine (live underlined pre-edit)       │
  │       └─ Fallback: Clipboard set + Ctrl+V via libei RemoteDesktop     │
@@ -63,21 +63,22 @@ Rust, single binary, `tokio` runtime with dedicated inference threads.
 | `hotkeys` | Portal session, bind shortcuts, hold/tap state machine | `ashpd` |
 | `audio` | PipeWire capture, ring buffer, resample to 16 kHz mono f32, 50ms chunk pump, real-time YIN F0 pitch tracking & energy decay | `pipewire` (or `cpal`), `rubato`, pure Rust |
 | `denoise` | Optional RNNoise | `nnnoiseless` |
-| `vad` | Silero VAD: real-time speech boundary, auto-stop, silence rejection | `sherpa-onnx` |
-| `asr` | Polymorphic `NaradAsrEngine`: Online streaming (Zipformer) with dynamic Prefix Trie Joiner biasing, Chunked (Moonshine/Whisper), Direct Translation | `sherpa-onnx`, pure Rust |
+| `vad` | Silero VAD: real-time speech boundary (`TURN_PAUSE_THRESHOLD_MS = 700`), incomplete-clause pause grace, silence rejection (`VadGate` implementing `VadBackend`) | `sherpa-onnx`, pure Rust |
+| `asr` | Backend-agnostic `asr/` tree: `traits.rs` (`OfflineAsrBackend`, `StreamingAsrBackend`, `StreamingSession`, `VadBackend`, `ModelFormat` for `.ort`/`.onnx`/`.nnef`), `sherpa.rs` (`SherpaOfflineBackend`, `SherpaOnlineBackend`, `SherpaVadBackend`), `models.rs` (format-agnostic discovery), `bias.rs`, `prosody.rs`, `agreement.rs`, and `mod.rs` (`TwoTierAsrEngine`) | `sherpa-onnx`, pure Rust |
 | `ibus` | Native IBus IME Engine (`org.freedesktop.IBus.Engine`), live underlined pre-edit, cursor anchoring, surrounding-text receiver, dual-buffer keystroke arbiter, word-level rewind on Backspace | `zbus`, pure Rust |
 | `hardware`| CPU topology & SIMD profiler (AVX2/AVX-512/AMX), dynamic BYOM model manifest parser, thread tuning | pure Rust |
 | `context` | AT-SPI2 accessibility crawler, active window tracker, IDE symbol harvester, dynamic hotword biasing | `zbus`, pure Rust |
-| `text` | Spoken commands, 3-token syntactic lookaround, eager escape, homophone collocations, punctuation precedence, deterministic ITN | pure Rust |
+| `text` | Spoken commands (comma-tolerant case commands, literal escapes), 3-token syntactic lookaround, homophone collocations, punctuation precedence | pure Rust |
+| `itn` | Deterministic offline Inverse Text Normalization (`itn.rs`: numbers, decimals, percentages, currency, times, ordinals) | pure Rust |
 | `translate`| MT pack runner / single-pass Whisper cross-lingual translator | `sherpa-onnx`, `ct2rs` |
-| `cleanup` | Speech repair pruner, GroundingGuard with homophone equivalence whitelist (ADR-0001), unified clean pipeline | `llama-cpp-2` (llama.cpp, GGUF), pure Rust |
+| `cleanup` | Unified clean pipeline: filler/repair pruner, `standardize_sentence`, `GroundingGuard` with homophone equivalence whitelist (ADR-0006), and `apply_selection_command` | `llama-cpp-2` (llama.cpp, GGUF), pure Rust |
 | `insert` | Fallback clipboard save/set/restore, paste keystroke via libei, terminal detection, undo | `ashpd`, `reis` |
 | `store` | SQLite schema, FTS5 search, retention jobs, audio spool, auto-learning dictionary | `rusqlite` |
 | `models` | Registry of installed packs, zero-downtime hot-swap (`arc_swap`), benchmark | `arc_swap` |
 | `mcp` | Local stdio/Unix Model Context Protocol server for coding agents | pure Rust |
 | `config` | TOML config, live reload | `serde`, `toml`, `notify` |
 
-`sherpa-onnx` is the unified runtime for VAD, streaming ASR, offline chunked ASR, multilingual translation, wake-word spotting, and diarization. See `docs/adr/` for foundational architectural decision records (ADR-0001 through ADR-0004).
+Currently `sherpa.rs` implements the `OfflineAsrBackend`, `StreamingAsrBackend`, and `VadBackend` traits over `sherpa-onnx`, behind format-agnostic pack discovery (`ModelFormat`: `.ort`/`.onnx`/`.nnef`). See `docs/adr/` for foundational architectural decision records (ADR-0001 through ADR-0013).
 
 ### 3.2 GNOME extension (`extension/`)
 
@@ -108,11 +109,11 @@ t0       hotkey Activated (portal)
 t_stream (every 40ms audio chunk)
          ├─ YIN F0 pitch tracking & energy decay estimation (audio.rs)
          ├─ Tier 1: push chunk to OnlineRecognizer (Streaming Zipformer Transducer)
-         ├─ beam search with Joiner Prefix Trie logit boost (asr.rs)
+         ├─ beam search with Joiner Prefix Trie logit boost (asr/bias.rs)
          ├─ eager escape stripping & 3-token syntactic lookaround (text.rs)
          ├─ IBus UpdatePreeditText (sub-10ms underlined preview directly at cursor)
          ├─ emit D-Bus Level / Frequency spectrum (animates 16-band minimal HUD capsule)
-         └─ prosodic pause / energy boundary detected (≥350ms):
+         └─ prosodic pause / energy boundary detected (≥350ms, extended on incomplete clause):
              └─ dispatch closed audio slice to Tier 2 worker pool (Parakeet TDT 0.6B)
 t_tier2  (concurrent during vocal pauses)
          ├─ background TDT 0.6B transcribes finalized clause with high accuracy (>90%)
@@ -206,7 +207,7 @@ sequenceDiagram
 - Uses the Myers diff algorithm to extract error-correction pairs `(observed_source, phrase)` without popups or manual dictionary forms.
 - Reversible: pressing `Ctrl+Z` (`UndoLast`) invalidates the candidate (`is_deleted = true`, `count = 0`), preventing dictionary corruption from arbitrary text edits.
 
-#### Pillar 2: Lock-Free Dynamic Joiner Biasing (`crates/naradd/src/asr.rs`)
+#### Pillar 2: Lock-Free Dynamic Joiner Biasing (`crates/naradd/src/asr/bias.rs`)
 - Words in `auto_corrections`, `dictionary`, and screen context are compiled into an in-memory prefix trie.
 - At runtime, hotwords are fed directly to `OnlineRecognizer::create_stream_with_hotwords` (Tier 1) and TDT Joiner biasing (Tier 2).
 - Additive logit boost (+3.0 dB for learned corrections) guarantees deterministic recall on subsequent attempts.
@@ -308,7 +309,7 @@ narad/
 Detailed records live in individual documents under [`docs/adr/`](./adr/):
 
 - **[ADR-0001: Native IBus Pre-Edit Engine vs. Simulated Keystroke/Clipboard Paste](./adr/0001-native-ibus-preedit-engine.md)**: Emits uncommitted tokens via `UpdatePreeditText` at the cursor, locking text with `CommitText`; falls back to `libei` on non-IBus targets.
-- **[ADR-0002: Polymorphic Universal BYOM ASR Dispatcher & Hardware Profiler](./adr/0002-polymorphic-byom-asr-dispatcher.md)**: Online streaming (Zipformer), chunked pseudo-streaming (Whisper/Moonshine), and multilingual direct translation behind `NaradAsrEngine`.
+- **[ADR-0002: Polymorphic Universal BYOM ASR Dispatcher & Hardware Profiler](./adr/0002-polymorphic-byom-asr-dispatcher.md)**: Online streaming (Zipformer), chunked pseudo-streaming (Whisper/Moonshine), and multilingual direct translation behind pluggable ASR/VAD traits (`asr/traits.rs`: `OfflineAsrBackend`, `StreamingAsrBackend`, `VadBackend`; implemented in `asr/sherpa.rs` with format-agnostic pack discovery in `asr/models.rs`).
 - **[ADR-0003: Transactional Zero-Downtime Hot-Swapping via `ArcSwap`](./adr/0003-transactional-zero-downtime-hot-swapping.md)**: Background weight loading and atomic pointer swap without dropping hotkeys, audio frames, or client D-Bus connections.
 - **[ADR-0004: Local Desktop Accessibility (AT-SPI2) & Surrounding-Text Context Harvesting](./adr/0004-local-desktop-context-harvesting.md)**: 100% on-device AT-SPI2 D-Bus label extraction and IBus surrounding text loaded into `OnlineRecognizer::create_stream_with_hotwords`.
 - **[ADR-0005: Local Model Context Protocol (MCP) Server](./adr/0005-local-model-context-protocol-server.md)**: Native stdio and Unix domain socket MCP server inside `naradd` for AI coding agents.

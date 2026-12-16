@@ -5,7 +5,8 @@ Narad is a local voice-to-text stack comprising:
 1. **Desktop Layer (`extension/`)**: GNOME Shell extension floating HUD adhering to the Libadwaita dark visual system. Renders a ~28px circular anchor transitioning into an ultra-minimalist ~140px × 36px 16-band vocal frequency response capsule driven by 30 Hz Level D-Bus signals, with zero textual clutter.
 2. **Core Daemon (`crates/naradd/`)**:
    - `audio.rs`: Real-time PipeWire audio capture and YIN $F_0$ / tempo / SNR prosody tracking.
-   - `asr.rs`: Two-Tier ASR Engine unifying Tier 1 (Streaming Zipformer via `OnlineRecognizer`) for sub-10ms pre-edit tokens and Tier 2 (Parakeet TDT 0.6B via `OfflineRecognizer`) for high-accuracy clausal commits. Also houses `ContextBiasingTrie` with subword tokenization and logit biasing.
+   - `asr/`: Trait-split Two-Tier ASR subsystem (`traits.rs`, `sherpa.rs`, `models.rs`, `bias.rs`, `prosody.rs`, `agreement.rs`, `mod.rs`) unifying Tier 1 (Streaming Zipformer via `OnlineRecognizer`) for sub-10ms pre-edit tokens and Tier 2 (Parakeet TDT 0.6B via `OfflineRecognizer`) for high-accuracy clausal commits, plus `ContextBiasingTrie` logit biasing and `.ort`/`.onnx`/`.nnef` format-agnostic pack discovery.
+   - `itn.rs` & `vad.rs`: Deterministic Inverse Text Normalization (`itn.rs`) and Silero VAD (`VadGate` implementing `VadBackend`, `TURN_PAUSE_THRESHOLD_MS = 700`) with incomplete-clause pause grace.
    - `pipeline.rs`: Audio dispatch pipeline detecting 350ms prosodic pauses, slicing raw audio clauses to a background worker pool, managing tail decoding (<1.5s) on stop for <200ms insertion latency, and synchronizing rewind suppression.
    - `ibus.rs`: Dual-buffer IME keystroke arbitration (printable keys commit pre-edit and pass through, Backspace triggers word-level rewind), plus 5.0s Dwell Observation Window monitoring deletions for Myers diff learning.
 3. **Storage & Data Schemas (`crates/narad-core/src/store/`)**:
@@ -34,8 +35,8 @@ Narad is a local voice-to-text stack comprising:
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
 | 1 | Minimalist 16-Band Floating HUD | `extension/` (extension.js, stylesheet.css, metadata.json, hud-parity.test.ts) | none | PLANNED |
-| 2 | Two-Tier Asynchronous Dictation Engine | `crates/naradd/src/asr.rs`, `pipeline.rs`, `audio.rs`, `ibus.rs` | none | PLANNED |
-| 3 | Continuous Self-Improvement Engine (4 Pillars) | `crates/narad-core/src/store/`, `crates/naradd/src/{ibus.rs, asr.rs, audio.rs}` | M2 | PLANNED |
+| 2 | Two-Tier Asynchronous Dictation Engine | `crates/naradd/src/asr/`, `pipeline.rs`, `audio.rs`, `ibus.rs`, `itn.rs` | none | PLANNED |
+| 3 | Continuous Self-Improvement Engine (4 Pillars) | `crates/narad-core/src/store/`, `crates/naradd/src/{ibus.rs, asr/, audio.rs}` | M2 | PLANNED |
 | 4 | Final E2E Suite, Benchmarks & Hardening | Full workspace validation, benchmark on `87.wav`, Tier 1-5 tests, zero warnings | M1, M2, M3 | PLANNED |
 
 ## Interface Contracts
@@ -76,7 +77,8 @@ Narad is a local voice-to-text stack comprising:
 - `crates/narad-core/src/store/`: Database schema migrations and SQLite queries.
 - `crates/naradd/src/`:
   - `audio.rs`: Audio capture, YIN pitch tracking, voice profile persistence.
-  - `asr.rs`: `TwoTierAsrEngine`, `ContextBiasingTrie`, `ProsodicPunctuationTrigger`.
+  - `asr/`: `TwoTierAsrEngine`, `OfflineAsrBackend`, `StreamingAsrBackend`, `SherpaOfflineBackend`, `ContextBiasingTrie`, `ProsodicPunctuationTrigger`, format-agnostic pack discovery (`.ort`/`.onnx`/`.nnef`).
+  - `itn.rs` & `vad.rs`: Deterministic ITN rules and Silero `VadGate` (`VadBackend`).
   - `pipeline.rs`: Audio chunk pump, clausal pause detection & slicing, tail decoding on stop.
   - `ibus.rs`: IBus engine state, dual-buffer keystroke arbitration, 5.0s dwell observation.
 - `spikes/asr-bench/`: Comparative benchmark harness and `87.wav` fixture evaluation.

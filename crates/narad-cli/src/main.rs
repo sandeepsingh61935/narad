@@ -3,7 +3,6 @@ use clap::{Parser, Subcommand};
 use narad_dbus::{DaemonProxy, HistoryEntry};
 use zbus::Connection;
 
-const DEFAULT_MODE: &str = "plain";
 const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const DEFAULT_ASR_ID: &str = "parakeet-ctc-110m-int8";
 
@@ -16,22 +15,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Daemon mode, pause flag, and HUD visibility
+    /// Daemon pause flag and HUD visibility
     Status,
-    /// Begin dictation (stub session state)
-    Start {
-        #[arg(long, default_value = DEFAULT_MODE)]
-        mode: String,
-    },
+    /// Begin dictation
+    Start,
     /// End dictation session
     Stop,
     /// Discard in-flight session
     Cancel,
     /// Start if idle, otherwise stop
-    Toggle {
-        #[arg(long, default_value = DEFAULT_MODE)]
-        mode: String,
-    },
+    Toggle,
     /// List history rows (optional text query)
     History {
         /// Text query. `--query` is an alias of `--search`.
@@ -51,9 +44,6 @@ enum Commands {
     Transcribe {
         #[arg(value_name = "FILE")]
         path: String,
-        /// Empty uses the current session mode
-        #[arg(long, default_value = "")]
-        mode: String,
         /// Destination language; non-empty is refused until Phase 3
         #[arg(long, default_value = "")]
         to: String,
@@ -110,19 +100,17 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Status => {
-            let mode = proxy.mode().await.context("read Mode property")?;
             let paused = proxy.paused().await.context("read Paused property")?;
             let hud_visible = proxy
                 .hud_visible()
                 .await
                 .context("read HudVisible property")?;
-            println!("mode: {mode}");
             println!("paused: {paused}");
             println!("hud_visible: {hud_visible}");
         }
-        Commands::Start { mode } => {
-            proxy.start(&mode).await.context("Start")?;
-            println!("started (mode: {mode})");
+        Commands::Start => {
+            proxy.start().await.context("Start")?;
+            println!("started");
         }
         Commands::Stop => {
             proxy.stop().await.context("Stop")?;
@@ -132,9 +120,9 @@ async fn main() -> Result<()> {
             proxy.cancel().await.context("Cancel")?;
             println!("cancelled");
         }
-        Commands::Toggle { mode } => {
-            proxy.toggle(&mode).await.context("Toggle")?;
-            println!("toggled (mode: {mode})");
+        Commands::Toggle => {
+            proxy.toggle().await.context("Toggle")?;
+            println!("toggled");
         }
         Commands::History {
             query,
@@ -143,7 +131,7 @@ async fn main() -> Result<()> {
             json,
         } => {
             let rows = proxy
-                .history(&query, offset, limit, "", "", "", "", "")
+                .history(&query, offset, limit, "", "", "", "")
                 .await
                 .context("History")?;
             if json {
@@ -154,14 +142,14 @@ async fn main() -> Result<()> {
         }
         Commands::Last => {
             let rows = proxy
-                .history("", 0, 1, "", "", "", "", "")
+                .history("", 0, 1, "", "", "", "")
                 .await
                 .context("History")?;
             print_history(&rows);
         }
-        Commands::Transcribe { path, mode, .. } => {
+        Commands::Transcribe { path, .. } => {
             let id = proxy
-                .transcribe(&path, mode.trim(), "")
+                .transcribe(&path, "")
                 .await
                 .context("Transcribe")?;
             println!("transcribed {id}");
@@ -329,14 +317,14 @@ fn print_history(rows: &[HistoryEntry]) {
         return;
     }
     println!(
-        "{:<6} {:<14} {:<8} {:<10} {:<8} {}",
-        "id", "created_at", "dur_ms", "mode", "status", "text"
+        "{:<6} {:<14} {:<8} {:<8} {}",
+        "id", "created_at", "dur_ms", "status", "text"
     );
     for e in rows {
         let text = e.final_text.replace('\n', " ");
         println!(
-            "{:<6} {:<14} {:<8} {:<10} {:<8} {}",
-            e.id, e.created_at, e.duration_ms, e.mode, e.insert_status, text
+            "{:<6} {:<14} {:<8} {:<8} {}",
+            e.id, e.created_at, e.duration_ms, e.insert_status, text
         );
     }
 }
@@ -606,11 +594,10 @@ mod tests {
     }
 
     #[test]
-    fn transcribe_to_refused_without_bus_and_mode_parsed() {
+    fn transcribe_to_refused_without_bus_and_mode_flags_rejected() {
         match parse(&["narad", "transcribe", "clip.wav", "--to", "hi"]) {
-            Commands::Transcribe { path, mode, to } => {
+            Commands::Transcribe { path, to } => {
                 assert_eq!(path, "clip.wav");
-                assert_eq!(mode, "");
                 let err = refuse_translation(&to).expect_err("phase 3");
                 assert!(
                     err.to_string().contains("translation is a Phase 3 feature"),
@@ -620,19 +607,14 @@ mod tests {
             other => panic!("expected transcribe, got {other:?}"),
         }
         match parse(&["narad", "transcribe", "clip.wav"]) {
-            Commands::Transcribe { path, mode, .. } => {
+            Commands::Transcribe { path, .. } => {
                 assert_eq!(path, "clip.wav");
-                assert_eq!(mode, "");
             }
             other => panic!("expected transcribe, got {other:?}"),
         }
-        match parse(&["narad", "transcribe", "clip.wav", "--mode", "code"]) {
-            Commands::Transcribe { path, mode, .. } => {
-                assert_eq!(path, "clip.wav");
-                assert_eq!(mode, "code");
-            }
-            other => panic!("expected transcribe, got {other:?}"),
-        }
+        assert!(Cli::try_parse_from(["narad", "start", "--mode", "code"]).is_err());
+        assert!(Cli::try_parse_from(["narad", "toggle", "--mode", "email"]).is_err());
+        assert!(Cli::try_parse_from(["narad", "transcribe", "clip.wav", "--mode", "code"]).is_err());
     }
 
     #[test]

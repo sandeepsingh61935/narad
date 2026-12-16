@@ -63,7 +63,7 @@ Daemon + hotkey (hold/tap) + floating HUD + record + VAD + ASR + paste insert + 
 - Audio retention, retention policy, pause, history extras, export, stats (FR-HIS-5..8)
 - File transcription (FR-ASR-6), HUD context menu (FR-DOT-4), CLI history/transcribe (FR-CLI-2/3)
 
-**UI in this phase:** History, Stats, Hotkeys, Audio, Dictionary, Privacy, and the HUD including its right-click menu. Those pages stay. The Models item, the static model catalog, and `/setup`’s model picker are Phase 3 and come out of the window until then. Per-app profiles and the cleanup mode editor stay Phase 4. The active-mode list already wired to config may stay; it does not grow prompts, temperature, or a Save button.
+**UI in this phase:** History, Stats, Hotkeys, Audio, Dictionary, Privacy, App profiles, and the HUD including its right-click menu. Those pages stay. The Models item, the static model catalog, and `/setup`’s model picker are Phase 3 and come out of the window until then. LLM cleanup stays Phase 4.
 
 **Impeccable:** not on the Stitch paste. After the shell shows only these surfaces, `critique` then `audit` on `dashboard/src/routes/+layout.svelte`. Each later Phase 2 page gets `distill` → `critique` → `audit` only once it reads live daemon state.
 
@@ -81,16 +81,15 @@ Daemon + hotkey (hold/tap) + floating HUD + record + VAD + ASR + paste insert + 
 
 **Impeccable:** `shape` the catalog once, against FR-MDL, before implementation. Then the three beats. `clarify` and `harden` for download, verify, failed, and active.
 
-## Phase 4 — AI cleanup and modes
+## Phase 4 — AI cleanup
 
-- Local LLM cleanup with per-mode prompts and grounding guard (FR-TXT-6/7/8)
-- Built-in modes + user-defined modes, mode hotkeys, spoken prefixes (FR-ACT-4/5)
-- Selection command mode (FR-INS-6)
-- Per-app profiles (FR-CTX-2)
+- Local LLM cleanup with grounding guard (FR-TXT-6/8) for unified clean dictation
+- Selection command (`Ctrl+Alt+R`) with LLM transform (FR-INS-6)
+- `FR-ACT-4/5`, `FR-TXT-7`, and `FR-CTX-2` mode presets superseded/simplified; per-app paste profiles stay Phase 2
 
-**UI in this phase:** mode editor (hotkey, spoken prefix, measured extra delay, before/after on a real sample) and per-app default mode. Decision #3 (cleanup LLM) is settled in REQUIREMENTS §8 before a model name is shown. Selection command is a HUD state, not a dashboard costume.
+**UI in this phase:** LLM cleanup toggle/runtime settings and measured latency/quality feedback. Decision #3 (cleanup LLM) is settled in REQUIREMENTS §8 before a model name is shown. Selection command is a HUD state, not a dashboard costume.
 
-**Impeccable:** `shape` the mode editor once. Then the three beats. Duplicate a built-in mode; the editor does not add a Save button.
+**Impeccable:** `shape` the LLM cleanup controls once. Then the three beats without adding a Save button.
 
 ## Phase 5 — Hands-free
 

@@ -1741,7 +1741,7 @@ impl PipelineHandle {
         .map_err(|e| e.to_string())?;
         let rms_bits = capture.rms_bits.clone();
 
-        let listen_gen = {
+        let (listen_gen, has_selection) = {
             let mut st = self
                 .inner
                 .state
@@ -1752,14 +1752,16 @@ impl PipelineHandle {
             st.listen_generation = st.listen_generation.wrapping_add(1);
             st.awaiting_hold_release = hold_flag_for_listen(&trigger, st.hold_epoch);
             st.dbus_state = SessionState::LISTENING.to_string();
-            st.listen_generation
+            (st.listen_generation, st.selection_context.is_some())
         };
 
         self.emit_state(SessionState::LISTENING).await;
         // Harvest before pumps so ArcSwap + stream trie include screen terms (FR-CTX-3/4).
         self.apply_dictate_harvest().await;
         self.spawn_level_pump(rms_bits);
-        self.spawn_streaming_pump(listen_gen);
+        if !has_selection {
+            self.spawn_streaming_pump(listen_gen);
+        }
         self.spawn_max_duration_timer(listen_gen);
         self.spawn_silence_timer(listen_gen);
         info!("listening");
@@ -2425,10 +2427,16 @@ impl PipelineHandle {
             return Ok(());
         }
 
-        let batch_on_stop =
-            self.inner.config.audio.delivery_mode == DictationDeliveryMode::BatchOnStop;
+        let has_selection = self
+            .inner
+            .state
+            .lock()
+            .map(|st| st.selection_context.is_some())
+            .unwrap_or(false);
+        let batch_on_stop = has_selection
+            || self.inner.config.audio.delivery_mode == DictationDeliveryMode::BatchOnStop;
         let fallback_strategy = self.inner.config.audio.fallback_typing_strategy;
-        let use_tier2_stop = self.has_tier2_path();
+        let use_tier2_stop = !has_selection && self.has_tier2_path();
         let active_id_snapshot = self.active_engine().unwrap_or_default();
         let has_capture = self
             .inner
@@ -2830,6 +2838,21 @@ impl PipelineHandle {
                         .transcribe(&decode_samples, audio::TARGET_SAMPLE_RATE)
                         .map_err(|e| e.to_string())
                         .map(|t| Some((t, target_model_id, t0.elapsed().as_secs_f64() * 1000.0)));
+                }
+            }
+            if let Ok(guard) = asr_slot.tier2_override.lock() {
+                if let Some(ref f) = *guard {
+                    let t0 = Instant::now();
+                    match f(&decode_samples) {
+                        Ok(text) => {
+                            return Ok(Some((
+                                text,
+                                crate::asr::DEFAULT_TIER2_ASR_ID.to_string(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            )));
+                        }
+                        Err(e) => warn!(error = %e, "fallback tier2 override transcribe failed"),
+                    }
                 }
             }
             if let Ok(guard) = asr_slot.two_tier.lock() {
@@ -5372,6 +5395,41 @@ mod tests {
                 assert_eq!(entry.final_text, "Do not do it, will not work.");
             })
             .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn selection_command_under_streaming_two_tier_transforms_selection_in_begin_stop() {
+        let (_dir, pipe) = test_pipe();
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        pipe.set_tier2_override(Arc::new(|_samples: &[f32]| {
+            Ok("make this formal".to_string())
+        }));
+        assert!(pipe.has_tier2_path());
+
+        insert::with_test_inserts(Arc::clone(&pasted), async {
+            let pcm = vec![0.2f32; 8_000];
+            {
+                let mut st = pipe.inner.state.lock().expect("state");
+                st.dbus_state = SessionState::LISTENING.to_string();
+                st.active_model = crate::asr::DEFAULT_ONLINE_ASR_ID.to_string();
+                st.listen_started = Some(Instant::now());
+                st.selection_context = Some("don't do it, won't work".to_string());
+                st.capture = Some(audio::CaptureHandle::stub_for_test(pcm));
+            }
+            pipe.begin_stop().await.expect("begin_stop");
+            assert_eq!(
+                pasted.lock().expect("pasted").as_slice(),
+                ["Do not do it, will not work."]
+            );
+            let entry = pipe
+                .with_store(|s| s.get(1).map_err(|e| e.to_string()))
+                .expect("store")
+                .expect("entry");
+            assert_eq!(entry.kind, "selection_command");
+            assert_eq!(entry.raw_text, "make this formal");
+            assert_eq!(entry.final_text, "Do not do it, will not work.");
         })
         .await;
     }

@@ -1,8 +1,8 @@
 //! Local AI cleanup pipeline heuristics and grounding guard (FR-TXT-6/7/8).
 //!
-//! Mode-specific transformations (Clean, Bullet, Email) with Plain and Code modes
-//! disabled. Evaluated by a deterministic GroundingGuard (length ratio and novel-word
-//! thresholds) that falls back to pre-cleanup text with `flagged = true` upon violation.
+//! Unified speech cleanup (filler removal, repair pruning, casing/punctuation) plus
+//! explicit selection-command transforms, evaluated by a deterministic GroundingGuard
+//! that falls back to pre-cleanup text with `flagged = true` upon violation.
 
 use std::collections::HashSet;
 

@@ -9,12 +9,6 @@ pub fn apply_commands(raw: &str) -> String {
     render(&parse_events(raw))
 }
 
-/// Apply commands and format punctuation for the given mode (e.g. "code").
-pub fn apply_commands_in_mode(raw: &str, mode: &str) -> String {
-    let rendered = render(&parse_events(raw));
-    format_mode_punctuation(&rendered, mode)
-}
-
 /// One spoken phrase and the literal text that replaces it. No built-in pairs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replacement {
@@ -456,70 +450,6 @@ fn is_monetary_token(w: &str) -> bool {
             | "credit"
             | "debit"
     )
-}
-
-/// Formats punctuation spacing according to the specified editing mode.
-/// In "code" mode:
-/// - Double colons `::` are formatted without inner whitespace (`std::collections`).
-/// - Colons `:`, semicolons `;`, and dots `.` attach directly to the preceding word without whitespace.
-pub fn format_mode_punctuation(text: &str, mode: &str) -> String {
-    if !mode.eq_ignore_ascii_case("code") {
-        return text.to_string();
-    }
-
-    // Step 1: Normalize double colons.
-    // Replace any sequence of ':' followed by optional horizontal whitespace and ':' with '::'.
-    // Remove horizontal whitespace immediately before and after the double colon.
-    let mut step1 = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ':' {
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                j += 1;
-            }
-            if j < chars.len() && chars[j] == ':' {
-                // Found double colon
-                while step1.ends_with([' ', '\t']) {
-                    step1.pop();
-                }
-                step1.push_str("::");
-                i = j + 1;
-                while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        step1.push(chars[i]);
-        i += 1;
-    }
-
-    // Step 2: Attach colons (:), semicolons (;), and dots (.) directly to preceding word without spaces.
-    let mut out = String::with_capacity(step1.len());
-    let chars1: Vec<char> = step1.chars().collect();
-    let mut k = 0;
-    while k < chars1.len() {
-        let c = chars1[k];
-        if c == ':' || c == ';' || c == '.' {
-            let is_double_colon = (c == ':' && k + 1 < chars1.len() && chars1[k + 1] == ':')
-                || (c == ':' && k > 0 && chars1[k - 1] == ':');
-
-            if !is_double_colon {
-                while out.ends_with([' ', '\t']) {
-                    out.pop();
-                }
-            }
-            out.push(c);
-            k += 1;
-        } else {
-            out.push(c);
-            k += 1;
-        }
-    }
-
-    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1261,45 +1191,6 @@ mod tests {
             "they're", "going", "to", "clean", "their", "room", "over", "there",
         ];
         assert_eq!(disambiguate_homophones(&input), expected);
-    }
-
-    #[test]
-    fn code_mode_spacing_and_punctuation_formatting() {
-        assert_eq!(
-            format_mode_punctuation("std :: vector", "code"),
-            "std::vector"
-        );
-        assert_eq!(
-            format_mode_punctuation("std : : collections", "code"),
-            "std::collections"
-        );
-        assert_eq!(
-            format_mode_punctuation("std::collections", "code"),
-            "std::collections"
-        );
-        assert_eq!(
-            format_mode_punctuation("let x : i32 ;", "code"),
-            "let x: i32;"
-        );
-        assert_eq!(format_mode_punctuation("foo . bar", "code"), "foo. bar");
-        assert_eq!(format_mode_punctuation("a :: b :: c", "code"), "a::b::c");
-
-        // Non-code modes are left untouched
-        assert_eq!(
-            format_mode_punctuation("std :: vector", "plain"),
-            "std :: vector"
-        );
-        assert_eq!(
-            format_mode_punctuation("std :: vector", "email"),
-            "std :: vector"
-        );
-
-        // Integrated apply_commands_in_mode
-        assert_eq!(apply_commands_in_mode("std :: vector", "code"), "std::vector");
-        assert_eq!(
-            apply_commands_in_mode("let x colon i32 semicolon", "code"),
-            "let x: i32;"
-        );
     }
 
     #[test]

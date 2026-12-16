@@ -68,9 +68,9 @@ Rust, single binary, `tokio` runtime with dedicated inference threads.
 | `ibus` | Native IBus IME Engine (`org.freedesktop.IBus.Engine`), live underlined pre-edit, cursor anchoring, surrounding-text receiver, dual-buffer keystroke arbiter, word-level rewind on Backspace | `zbus`, pure Rust |
 | `hardware`| CPU topology & SIMD profiler (AVX2/AVX-512/AMX), dynamic BYOM model manifest parser, thread tuning | pure Rust |
 | `context` | AT-SPI2 accessibility crawler, active window tracker, IDE symbol harvester, dynamic hotword biasing | `zbus`, pure Rust |
-| `text` | Spoken commands, 3-token syntactic lookaround, eager escape, homophone collocations, code mode spacing, punctuation precedence | pure Rust |
+| `text` | Spoken commands, 3-token syntactic lookaround, eager escape, homophone collocations, punctuation precedence, deterministic ITN | pure Rust |
 | `translate`| MT pack runner / single-pass Whisper cross-lingual translator | `sherpa-onnx`, `ct2rs` |
-| `cleanup` | Speech repair pruner, GroundingGuard with homophone equivalence whitelist (ADR-0001), optional local LLM modes | `llama-cpp-2` (llama.cpp, GGUF), pure Rust |
+| `cleanup` | Speech repair pruner, GroundingGuard with homophone equivalence whitelist (ADR-0001), unified clean pipeline | `llama-cpp-2` (llama.cpp, GGUF), pure Rust |
 | `insert` | Fallback clipboard save/set/restore, paste keystroke via libei, terminal detection, undo | `ashpd`, `reis` |
 | `store` | SQLite schema, FTS5 search, retention jobs, audio spool, auto-learning dictionary | `rusqlite` |
 | `models` | Registry of installed packs, zero-downtime hot-swap (`arc_swap`), benchmark | `arc_swap` |
@@ -227,7 +227,7 @@ Locations (XDG):
 
 | Path | Content |
 |---|---|
-| `~/.config/narad/config.toml` | Settings, hotkeys, modes, per-app profiles |
+| `~/.config/narad/config.toml` | Settings, hotkeys, per-app profiles |
 | `~/.local/share/narad/narad.db` | History, dictionary, stats |
 | `~/.local/share/narad/audio/` | Retained audio (`<entry-id>.opus`) |
 | `~/.local/share/narad/models/<type>/<id>/` | Model packs + `manifest.toml` |

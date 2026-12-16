@@ -11,7 +11,6 @@ use std::path::PathBuf;
 pub struct DashboardConfig {
     pub activation: ActivationConfig,
     pub audio: AudioConfig,
-    pub general: GeneralConfig,
     pub models: ModelsConfig,
     pub history: HistoryConfig,
     /// Spoken → written phrases (FR-TXT-3). Round-tripped so a save does not drop them.
@@ -31,7 +30,6 @@ impl Default for DashboardConfig {
         Self {
             activation: ActivationConfig::default(),
             audio: AudioConfig::default(),
-            general: GeneralConfig::default(),
             models: ModelsConfig::default(),
             history: HistoryConfig::default(),
             replacements: Vec::new(),
@@ -63,7 +61,6 @@ impl Default for ContextConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppProfile {
     pub app_id: String,
-    pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_with_shift: Option<bool>,
 }
@@ -87,9 +84,6 @@ pub struct ActivationConfig {
     /// Selection command hotkey (FR-INS-6). Round-tripped so a save does not drop it.
     #[serde(default = "default_selection_hotkey")]
     pub selection_hotkey: String,
-    /// Mode hotkeys enabled (Ctrl+Alt+1..5) (FR-ACT-4). Round-tripped so a save does not drop it.
-    #[serde(default = "default_mode_hotkeys_enabled")]
-    pub mode_hotkeys_enabled: bool,
     pub hold_tap_threshold_ms: u64,
     #[serde(default)]
     pub wake_word_enabled: bool,
@@ -105,10 +99,6 @@ fn default_selection_hotkey() -> String {
     "Ctrl+Alt+R".to_string()
 }
 
-fn default_mode_hotkeys_enabled() -> bool {
-    true
-}
-
 fn default_wake_word_phrase() -> String {
     "hey narad".to_string()
 }
@@ -120,7 +110,6 @@ impl Default for ActivationConfig {
             paste_last_hotkey: "Ctrl+Alt+V".to_string(),
             undo_last_hotkey: "Ctrl+Alt+Z".to_string(),
             selection_hotkey: default_selection_hotkey(),
-            mode_hotkeys_enabled: default_mode_hotkeys_enabled(),
             hold_tap_threshold_ms: 250,
             wake_word_enabled: false,
             wake_word_phrase: default_wake_word_phrase(),
@@ -186,20 +175,6 @@ impl Default for AudioConfig {
             delivery_mode: default_delivery_mode(),
             streaming_live_preview: default_streaming_live_preview(),
             fallback_typing_strategy: default_fallback_typing_strategy(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GeneralConfig {
-    pub active_mode: String,
-}
-
-impl Default for GeneralConfig {
-    fn default() -> Self {
-        Self {
-            active_mode: "plain".to_string(),
         }
     }
 }
@@ -332,7 +307,7 @@ paste_last_hotkey = "Ctrl+Shift+V"
     }
 
     #[test]
-    fn reserialize_keeps_selection_and_mode_hotkeys() {
+    fn reserialize_keeps_selection_and_ignores_legacy_mode_hotkeys() {
         let raw = r#"
 [activation]
 selection_hotkey = "Ctrl+Shift+R"
@@ -340,19 +315,17 @@ mode_hotkeys_enabled = false
 "#;
         let cfg: DashboardConfig = toml::from_str(raw).expect("parse");
         assert_eq!(cfg.activation.selection_hotkey, "Ctrl+Shift+R");
-        assert!(!cfg.activation.mode_hotkeys_enabled);
         let text = toml::to_string_pretty(&cfg).expect("serialize");
         assert!(text.contains("selection_hotkey = \"Ctrl+Shift+R\""));
-        assert!(text.contains("mode_hotkeys_enabled = false"));
+        assert!(!text.contains("mode_hotkeys_enabled"));
         let again: DashboardConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again.activation, cfg.activation);
     }
 
     #[test]
-    fn default_selection_and_mode_hotkeys() {
+    fn default_selection_hotkey_matches_spec() {
         let cfg = DashboardConfig::default();
         assert_eq!(cfg.activation.selection_hotkey, "Ctrl+Alt+R");
-        assert!(cfg.activation.mode_hotkeys_enabled);
     }
 
     #[test]
@@ -471,16 +444,15 @@ dictate_hotkey = "Ctrl+Alt+D"
         let cfg: DashboardConfig = toml::from_str(raw).expect("parse");
         assert_eq!(cfg.profiles.len(), 2);
         assert_eq!(cfg.profiles[0].app_id, "code");
-        assert_eq!(cfg.profiles[0].mode, "code");
         assert_eq!(cfg.profiles[0].paste_with_shift, Some(false));
         assert_eq!(cfg.profiles[1].app_id, "org.gnome.Terminal");
-        assert_eq!(cfg.profiles[1].mode, "plain");
         assert_eq!(cfg.profiles[1].paste_with_shift, Some(true));
 
         let text = toml::to_string_pretty(&cfg).expect("serialize");
         assert!(text.contains("[[profiles]]"));
         assert!(text.contains("app_id = \"code\""));
         assert!(text.contains("paste_with_shift = true"));
+        assert!(!text.contains("\nmode ="));
 
         let again: DashboardConfig = toml::from_str(&text).expect("reparse");
         assert_eq!(again.profiles, cfg.profiles);

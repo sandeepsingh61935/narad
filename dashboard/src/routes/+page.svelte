@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
-  import { ACTIVE_MODES, defaultConfig, type DashboardConfig } from "$lib/config";
+  import { defaultConfig, type DashboardConfig } from "$lib/config";
   import { cleanDictionaryPairs, validateDictionaryPair } from "$lib/dictionary";
   import {
     displayText,
@@ -26,11 +26,8 @@
     84, 59, 37, 24, 31, 54, 47, 22,
   ];
 
-  const FILTER_MODES = ["All modes", ...ACTIVE_MODES];
-
   type SessionStatus = {
     paused: boolean;
-    mode: string;
   };
 
   const SEED_ENTRIES: HistoryEntry[] = [
@@ -170,7 +167,6 @@
   let appliedQuery = $state("");
   let fromDay = $state("");
   let toDay = $state("");
-  let modeFilter = $state("");
   let appFilter = $state("");
   let langFilter = $state("");
   let appliedNarrowed = $state(false);
@@ -178,7 +174,6 @@
   let loading = $state(true);
   let reachable = $state(true);
   let paused = $state(false);
-  let mode = $state("plain");
   let modelId = $state("parakeet-ctc-110m-int8");
 
   let selectedId = $state<number | null>(null);
@@ -229,7 +224,6 @@
       loading,
       reachable,
       paused,
-      mode,
       modelId,
       query: appliedQuery,
       narrowed: appliedNarrowed,
@@ -705,7 +699,6 @@
       query,
       from_day: fromDay,
       to_day: toDay,
-      mode: modeFilter,
       app_id: appFilter,
       src_lang: langFilter,
     });
@@ -745,14 +738,12 @@
             ]);
             if (config) {
               modelId = config.models.asr_english;
-              mode = config.general.active_mode;
             }
             if (modelStatus?.activeModelId) {
               modelId = modelStatus.activeModelId;
             }
             if (status) {
               paused = status.paused;
-              mode = status.mode;
             }
           } catch {
             // ignore
@@ -769,9 +760,6 @@
               e.raw_text.toLowerCase().includes(q) ||
               (e.app_id && e.app_id.toLowerCase().includes(q)),
           );
-        }
-        if (filters.mode) {
-          list = list.filter((e) => e.mode === filters.mode);
         }
         entries = list;
         reachable = true;

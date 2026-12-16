@@ -8,7 +8,6 @@
   type HudState = "idle" | "listening" | "processing" | "result" | "error";
 
   let hudState = $state<HudState>("idle");
-  let activeMode = $state<string>("plain");
   let deliverMode = $state<"insert" | "copy">("insert");
   let paused = $state<boolean>(false);
   let modelLabel = $state<string>("parakeet-ctc-110m-int8");
@@ -150,23 +149,6 @@
     menuOpen = true;
   }
 
-  async function selectMode(m: string) {
-    activeMode = m;
-    menuOpen = false;
-    if (isTauri()) {
-      try {
-        const cfg = await invoke<DashboardConfig>("load_config");
-        if (cfg) {
-          cfg.general.active_mode = m;
-          await invoke("save_config", { config: cfg });
-        }
-      } catch (e) {
-        console.warn("Failed to save mode:", e);
-      }
-    }
-    toast(`Mode set to ${m}`);
-  }
-
   async function togglePause() {
     paused = !paused;
     if (isTauri()) {
@@ -187,12 +169,10 @@
     if (!isTauri()) return;
     try {
       const cfg = await invoke<DashboardConfig>("load_config");
-      activeMode = cfg.general.active_mode || "plain";
       modelLabel = cfg.models.asr_english || "parakeet-ctc-110m-int8";
-      const status = await invoke<{ paused: boolean; mode: string }>("session_status");
+      const status = await invoke<{ paused: boolean }>("session_status");
       if (status) {
         paused = status.paused;
-        if (status.mode) activeMode = status.mode;
       }
     } catch {
       // ignore
@@ -294,7 +274,6 @@
           </span>
           <span class="hud-label">Listening</span>
           <span class="hud-meta">
-            <span id="hud-mode">{activeMode.toUpperCase()}</span> ·
             <span id="listen-timer">0:{String(listenTimer).padStart(2, "0")}</span>
           </span>
         </span>
@@ -387,64 +366,8 @@
     style="left: {menuPos.x}px; top: {menuPos.y}px;"
     onclick={(e) => e.stopPropagation()}
     role="menu"
-    aria-label="Narad Mode Menu"
+    aria-label="Narad Menu"
   >
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitemradio"
-      aria-checked={activeMode === "plain"}
-      onclick={() => selectMode("plain")}
-    >
-      <span class="check-slot" data-on={activeMode === "plain" ? "1" : "0"}></span>
-      <span class="grow">Plain dictation</span>
-      <span class="kbd">Ctrl+Alt+1</span>
-    </button>
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitemradio"
-      aria-checked={activeMode === "clean"}
-      onclick={() => selectMode("clean")}
-    >
-      <span class="check-slot" data-on={activeMode === "clean" ? "1" : "0"}></span>
-      <span class="grow">AI clean</span>
-      <span class="kbd">Ctrl+Alt+2</span>
-    </button>
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitemradio"
-      aria-checked={activeMode === "email"}
-      onclick={() => selectMode("email")}
-    >
-      <span class="check-slot" data-on={activeMode === "email" ? "1" : "0"}></span>
-      <span class="grow">Email draft</span>
-      <span class="kbd">Ctrl+Alt+3</span>
-    </button>
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitemradio"
-      aria-checked={activeMode === "bullet"}
-      onclick={() => selectMode("bullet")}
-    >
-      <span class="check-slot" data-on={activeMode === "bullet" ? "1" : "0"}></span>
-      <span class="grow">Bullet points</span>
-      <span class="kbd">Ctrl+Alt+4</span>
-    </button>
-    <button
-      type="button"
-      class="menu-item"
-      role="menuitemradio"
-      aria-checked={activeMode === "code"}
-      onclick={() => selectMode("code")}
-    >
-      <span class="check-slot" data-on={activeMode === "code" ? "1" : "0"}></span>
-      <span class="grow">Code comment</span>
-      <span class="kbd">Ctrl+Alt+5</span>
-    </button>
-    <div class="menu-sep"></div>
     <button
       type="button"
       class="menu-item"

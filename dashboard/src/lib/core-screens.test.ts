@@ -48,13 +48,10 @@ test("hud page includes desktop simulator, all 5 states, context menu, and place
   assert.ok(hudPage.includes("hud-result"));
   assert.ok(hudPage.includes("hud-error"));
 
-  // Context menu with mode accelerators
+  // Context menu without mode accelerators
   assert.ok(hudPage.includes('id="hud-menu"'));
-  assert.ok(hudPage.includes("Ctrl+Alt+1"));
-  assert.ok(hudPage.includes("Ctrl+Alt+2"));
-  assert.ok(hudPage.includes("Ctrl+Alt+3"));
-  assert.ok(hudPage.includes("Ctrl+Alt+4"));
-  assert.ok(hudPage.includes("Ctrl+Alt+5"));
+  assert.equal(hudPage.includes("Ctrl+Alt+1"), false);
+  assert.equal(hudPage.includes("Ctrl+Alt+5"), false);
 
   // Placement settings
   assert.ok(hudPage.includes("Edge snapping"));

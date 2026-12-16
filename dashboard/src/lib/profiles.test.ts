@@ -17,34 +17,31 @@ test("popular app suggestions contains standard apps with correct defaults", () 
   const code = POPULAR_APP_SUGGESTIONS.find((s) => s.app_id === "code");
   assert.ok(code);
   assert.equal(code.name, "VS Code");
-  assert.equal(code.mode, "code");
   assert.equal(code.paste_with_shift, false);
 
   const terminal = POPULAR_APP_SUGGESTIONS.find((s) => s.app_id === "org.gnome.Terminal");
   assert.ok(terminal);
   assert.equal(terminal.name, "Terminal");
-  assert.equal(terminal.mode, "plain");
   assert.equal(terminal.paste_with_shift, true);
 
   const slack = POPULAR_APP_SUGGESTIONS.find((s) => s.app_id === "slack");
   assert.ok(slack);
   assert.equal(slack.name, "Slack");
-  assert.equal(slack.mode, "email");
   assert.equal(slack.paste_with_shift, false);
 
   const obsidian = POPULAR_APP_SUGGESTIONS.find((s) => s.app_id === "obsidian");
   assert.ok(obsidian);
-  assert.equal(obsidian.mode, "bullet");
+  assert.equal(obsidian.paste_with_shift, false);
 
   const discord = POPULAR_APP_SUGGESTIONS.find((s) => s.app_id === "discord");
   assert.ok(discord);
-  assert.equal(discord.mode, "email");
+  assert.equal(discord.paste_with_shift, false);
 });
 
 test("matchAppProfile matches exact and case-insensitive app IDs", () => {
   const profiles: AppProfile[] = [
-    { app_id: "code", mode: "code" },
-    { app_id: "slack", mode: "email" },
+    { app_id: "code" },
+    { app_id: "slack" },
   ];
 
   assert.equal(matchAppProfile(profiles, "code")?.app_id, "code");
@@ -57,9 +54,9 @@ test("matchAppProfile matches exact and case-insensitive app IDs", () => {
 
 test("matchAppProfile matches reverse and forward domain suffixes", () => {
   const profiles: AppProfile[] = [
-    { app_id: "code", mode: "code" },
-    { app_id: "org.gnome.Terminal", mode: "plain", paste_with_shift: true },
-    { app_id: "slack", mode: "email" },
+    { app_id: "code" },
+    { app_id: "org.gnome.Terminal", paste_with_shift: true },
+    { app_id: "slack" },
   ];
 
   // Target has domain prefix, profile is short name:
@@ -77,38 +74,34 @@ test("matchAppProfile matches reverse and forward domain suffixes", () => {
 
 test("validateProfile checks for required and unique app ID", () => {
   const existing: AppProfile[] = [
-    { app_id: "code", mode: "code" },
-    { app_id: "slack", mode: "email" },
+    { app_id: "code" },
+    { app_id: "slack" },
   ];
 
   // Empty app_id
-  assert.equal(validateProfile({ app_id: "", mode: "code" }, existing).valid, false);
-  assert.equal(validateProfile({ app_id: "   ", mode: "code" }, existing).valid, false);
-
-  // Missing or empty mode
-  assert.equal(validateProfile({ app_id: "discord", mode: "" }, existing).valid, false);
-  assert.equal(validateProfile({ app_id: "discord", mode: "   " }, existing).valid, false);
+  assert.equal(validateProfile({ app_id: "" }, existing).valid, false);
+  assert.equal(validateProfile({ app_id: "   " }, existing).valid, false);
 
   // Duplicate app_id
-  const dup = validateProfile({ app_id: "code", mode: "code" }, existing);
+  const dup = validateProfile({ app_id: "code" }, existing);
   assert.equal(dup.valid, false);
   assert.ok(dup.error);
 
-  const dupCase = validateProfile({ app_id: "  CODE  ", mode: "code" }, existing);
+  const dupCase = validateProfile({ app_id: "  CODE  " }, existing);
   assert.equal(dupCase.valid, false);
 
-  const dupSlack = validateProfile({ app_id: "  Slack  ", mode: "email" }, existing);
+  const dupSlack = validateProfile({ app_id: "  Slack  " }, existing);
   assert.equal(dupSlack.valid, false);
 
   // Editing existing profile (same app_id as currentAppId) is allowed
-  const editSelf = validateProfile({ app_id: "code", mode: "plain" }, existing, "code");
+  const editSelf = validateProfile({ app_id: "code" }, existing, "code");
   assert.equal(editSelf.valid, true);
 
-  const editSelfCase = validateProfile({ app_id: "CODE", mode: "plain" }, existing, "code");
+  const editSelfCase = validateProfile({ app_id: "CODE" }, existing, "code");
   assert.equal(editSelfCase.valid, true);
 
   // Valid new profile
-  const valid = validateProfile({ app_id: "discord", mode: "email" }, existing);
+  const valid = validateProfile({ app_id: "discord" }, existing);
   assert.equal(valid.valid, true);
   assert.equal(valid.error, undefined);
 });
@@ -123,22 +116,21 @@ test("app profiles page exists, wires auto-save, and follows sentence case copy"
 
   // Required copy
   assert.ok(page.includes("App profiles"));
-  assert.ok(page.includes("Configure default dictation mode and paste shortcut for specific applications."));
+  assert.ok(page.includes("Configure per-application paste shortcut overrides"));
   assert.ok(
     page.includes(
-      "No per-app profiles configured yet. Add an application profile below to automatically set the mode when focused."
+      "No per-app profiles configured yet. Add an application profile below to override its paste shortcut when focused."
     )
   );
   assert.ok(page.includes("Add application profile"));
   assert.ok(page.includes("Application ID"));
-  assert.ok(page.includes("Default mode"));
+  assert.equal(page.includes("Default mode"), false);
   assert.ok(page.includes("Ctrl+Shift+V paste"));
   assert.ok(page.includes("Add profile"));
   assert.ok(page.includes("Popular applications:"));
 
   // Accessible labels and hit targets
   assert.ok(page.includes("Remove profile for"));
-  assert.ok(page.includes("Default mode for"));
   assert.ok(page.includes("min-h-[36px]"));
   assert.ok(page.includes("focus-visible:ring-offset-surface"));
   assert.ok(page.includes('role="status"'));

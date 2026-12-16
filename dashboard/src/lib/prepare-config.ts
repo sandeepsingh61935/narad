@@ -1,4 +1,4 @@
-import { ACTIVE_MODES, type DashboardConfig, type Replacement, type AppProfile } from "./config";
+import type { DashboardConfig, Replacement, AppProfile } from "./config";
 
 export type PreparedConfig =
   | { ok: true; config: DashboardConfig }
@@ -57,11 +57,7 @@ export function cleanProfiles(profiles: AppProfile[] | undefined): AppProfile[] 
     const lowerKey = app_id.toLowerCase();
     if (seen.has(lowerKey)) continue;
     seen.add(lowerKey);
-    const mode = typeof p.mode === "string" ? p.mode.trim() : "plain";
-    const profile: AppProfile = {
-      app_id,
-      mode: mode.length > 0 ? mode : "plain",
-    };
+    const profile: AppProfile = { app_id };
     if (p.paste_with_shift === true) {
       profile.paste_with_shift = true;
     }
@@ -76,10 +72,6 @@ export function prepareConfigForSave(config: ConfigDraft): PreparedConfig {
   if (hold_tap_threshold_ms === null) {
     return { ok: false, error: THRESHOLD_ERROR };
   }
-  const active_mode = config.general.active_mode.trim() || "plain";
-  if (!(ACTIVE_MODES as readonly string[]).includes(active_mode)) {
-    return { ok: false, error: `unknown mode: ${active_mode}` };
-  }
   return {
     ok: true,
     config: {
@@ -88,7 +80,6 @@ export function prepareConfigForSave(config: ConfigDraft): PreparedConfig {
         paste_last_hotkey: config.activation.paste_last_hotkey.trim(),
         undo_last_hotkey: config.activation.undo_last_hotkey.trim(),
         selection_hotkey: config.activation.selection_hotkey.trim(),
-        mode_hotkeys_enabled: config.activation.mode_hotkeys_enabled !== false,
         hold_tap_threshold_ms,
         wake_word_enabled: config.activation.wake_word_enabled === true,
         wake_word_phrase: (config.activation.wake_word_phrase ?? "hey narad").trim() || "hey narad",
@@ -113,9 +104,6 @@ export function prepareConfigForSave(config: ConfigDraft): PreparedConfig {
           config.audio.fallback_typing_strategy === "endpoint_phrase"
             ? "endpoint_phrase"
             : "local_agreement",
-      },
-      general: {
-        active_mode,
       },
       models: {
         asr_english: config.models.asr_english.trim(),

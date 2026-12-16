@@ -4,10 +4,9 @@ export type HistoryScreenInput = {
   loading: boolean;
   reachable: boolean;
   paused: boolean;
-  mode: string;
   modelId: string;
   query: string;
-  /** True when a date, mode, app, or language filter is set. */
+  /** True when a date, app, or language filter is set. */
   narrowed: boolean;
   rows: HistoryEntry[];
   selectedId: number | null;
@@ -70,7 +69,7 @@ function detailView(input: HistoryScreenInput): DetailView | null {
 }
 
 function sessionStatus(input: HistoryScreenInput): string {
-  return input.paused ? "History paused" : `Ready · ${input.modelId} · ${input.mode}`;
+  return input.paused ? "History paused" : `Ready · ${input.modelId}`;
 }
 
 function insertLabel(status: string): string {
@@ -92,7 +91,7 @@ function rowPreview(entry: HistoryEntry): string {
 export type HudLine =
   | { state: "idle"; pill: null; paused?: false }
   | { state: "idle"; pill: "History paused"; paused: true }
-  | { state: "listening"; mode: string; elapsed: string; paused?: boolean }
+  | { state: "listening"; elapsed: string; paused?: boolean }
   | { state: "processing"; primary: "Transcribing…"; paused?: boolean }
   | { state: "inserted"; primary: "Inserted"; paused?: boolean }
   | { state: "copied"; primary: "Copied to clipboard"; reason: "No text field focused"; paused?: boolean }
@@ -102,7 +101,6 @@ export type HudLine =
 
 export type HudInput = {
   state: HudLine["state"];
-  mode?: string;
   elapsed?: string;
   errorPrimary?: string | null;
   /** Text removed by undo. Only the undone line reads this. */
@@ -121,7 +119,6 @@ export function hudLine(input: HudInput): HudLine {
     case "listening":
       return {
         state: "listening",
-        mode: input.mode ?? "",
         elapsed: input.elapsed ?? "",
         ...(paused ? { paused: true } : {}),
       };

@@ -46,7 +46,6 @@ function input(overrides: Partial<HistoryScreenInput> = {}): HistoryScreenInput 
     loading: false,
     reachable: true,
     paused: false,
-    mode: "plain",
     modelId: "parakeet-ctc-110m-int8",
     query: "",
     narrowed: false,
@@ -61,17 +60,17 @@ test("empty query and zero rows shows Nothing yet", () => {
   const screen = historyScreen(input());
   assert.deepEqual(screen, {
     kind: "empty",
-    status: "Ready · parakeet-ctc-110m-int8 · plain",
+    status: "Ready · parakeet-ctc-110m-int8",
     title: "Nothing yet",
     body: "Hold the dictate hotkey and speak.",
   });
 });
 
 test("a reachable empty archive still names Ready and the model id", () => {
-  const screen = historyScreen(input({ mode: "command", modelId: "custom-pack" }));
+  const screen = historyScreen(input({ modelId: "custom-pack" }));
   assert.equal(screen.kind, "empty");
   if (screen.kind !== "empty") return;
-  assert.equal(screen.status, "Ready · custom-pack · command");
+  assert.equal(screen.status, "Ready · custom-pack");
 });
 
 test("paused empty archive says History paused", () => {
@@ -81,7 +80,7 @@ test("paused empty archive says History paused", () => {
   assert.equal(screen.status, "History paused");
 });
 
-test("a mode filter with no rows is not an empty archive", () => {
+test("a narrowed filter with no rows is not an empty archive", () => {
   const screen = historyScreen(input({ narrowed: true }));
   assert.equal(screen.kind, "no-matches");
 });
@@ -90,7 +89,7 @@ test("a search with no rows offers Clear search", () => {
   const screen = historyScreen(input({ query: "kubernetes" }));
   assert.deepEqual(screen, {
     kind: "no-matches",
-    status: "Ready · parakeet-ctc-110m-int8 · plain",
+    status: "Ready · parakeet-ctc-110m-int8",
     title: "No matching transcriptions",
     clear: "Clear search",
   });
@@ -98,7 +97,7 @@ test("a search with no rows offers Clear search", () => {
 
 test("a search with no rows keeps History paused", () => {
   const screen = historyScreen(
-    input({ query: "kubernetes", paused: true, mode: "command", modelId: "custom-pack" }),
+    input({ query: "kubernetes", paused: true, modelId: "custom-pack" }),
   );
   assert.equal(screen.kind, "no-matches");
   if (screen.kind !== "no-matches") return;
@@ -129,11 +128,11 @@ test("paused history says History paused", () => {
 
 test("a reachable unpaused session names Ready and the model id", () => {
   const screen = historyScreen(
-    input({ rows: [entry()], mode: "command", modelId: "custom-pack" }),
+    input({ rows: [entry()], modelId: "custom-pack" }),
   );
   assert.equal(screen.kind, "results");
   if (screen.kind !== "results") return;
-  assert.equal(screen.status, "Ready · custom-pack · command");
+  assert.equal(screen.status, "Ready · custom-pack");
 });
 
 test("detail keeps the final/raw fallback when the chosen side is blank", () => {
@@ -212,9 +211,8 @@ test("a supplied error primary replaces the microphone sentence", () => {
 
 test("HUD lines match the seven session states", () => {
   assert.deepEqual(hudLine({ state: "idle" }), { state: "idle", pill: null });
-  assert.deepEqual(hudLine({ state: "listening", mode: "plain", elapsed: "1:05" }), {
+  assert.deepEqual(hudLine({ state: "listening", elapsed: "1:05" }), {
     state: "listening",
-    mode: "plain",
     elapsed: "1:05",
   });
   assert.deepEqual(hudLine({ state: "processing" }), {
@@ -352,10 +350,9 @@ test("HUD line reflects history paused state", () => {
     paused: true,
   });
   assert.deepEqual(
-    hudLine({ state: "listening", mode: "plain", elapsed: "0:12", paused: true }),
+    hudLine({ state: "listening", elapsed: "0:12", paused: true }),
     {
       state: "listening",
-      mode: "plain",
       elapsed: "0:12",
       paused: true,
     },

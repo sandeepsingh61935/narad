@@ -1,15 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { defaultConfig, type DashboardConfig, type AppProfile, ACTIVE_MODES } from "$lib/config";
+  import { defaultConfig, type DashboardConfig, type AppProfile } from "$lib/config";
   import { SAVED_NOTICE, saveDashboardConfig } from "$lib/settings-form";
   import {
     POPULAR_APP_SUGGESTIONS,
     validateProfile,
     type PopularAppSuggestion,
   } from "$lib/profiles";
-
-  const modes = ACTIVE_MODES;
 
   let config = $state<DashboardConfig>(defaultConfig());
   let loaded = $state(false);
@@ -21,14 +19,12 @@
 
   // Add profile card form state
   let newAppId = $state("");
-  let newMode = $state<string>("plain");
   let newPasteWithShift = $state(false);
 
   let addValidation = $derived(
     validateProfile(
       {
         app_id: newAppId,
-        mode: newMode,
         paste_with_shift: newPasteWithShift,
       },
       config.profiles
@@ -81,14 +77,12 @@
     if (!loaded || saving || !canAdd) return;
     const profile: AppProfile = {
       app_id: newAppId.trim(),
-      mode: newMode.trim() || "plain",
     };
     if (newPasteWithShift) {
       profile.paste_with_shift = true;
     }
     config.profiles = [...config.profiles, profile];
     newAppId = "";
-    newMode = "plain";
     newPasteWithShift = false;
     commit();
   }
@@ -103,7 +97,6 @@
 
   function applySuggestion(suggestion: PopularAppSuggestion) {
     newAppId = suggestion.app_id;
-    newMode = suggestion.mode;
     newPasteWithShift = suggestion.paste_with_shift;
   }
 
@@ -117,7 +110,7 @@
     <div class="flex flex-col gap-1">
       <h1 class="font-headline-lg text-headline-lg text-on-surface tracking-tight">App profiles</h1>
       <p class="font-body-default text-body-default text-on-surface-variant">
-        Configure default dictation mode and paste shortcut for specific applications.
+        Configure per-application paste shortcut overrides (`Ctrl+Shift+V` vs `Ctrl+V`).
       </p>
       <div class="min-h-[1.25rem]">
         {#if error}
@@ -136,7 +129,7 @@
       {#if config.profiles.length === 0}
         <div class="bg-surface-container-low rounded-xl p-6 flex flex-col gap-2 border border-outline-variant/30 text-center items-center justify-center">
           <p class="font-body-default text-body-default text-on-surface-variant max-w-[480px]">
-            No per-app profiles configured yet. Add an application profile below to automatically set the mode when focused.
+            No per-app profiles configured yet. Add an application profile below to override its paste shortcut when focused.
           </p>
         </div>
       {:else}
@@ -152,20 +145,6 @@
                 </span>
               </div>
               <div class="flex items-center gap-3 sm:gap-4 flex-wrap w-full sm:w-auto justify-end">
-                <div class="flex items-center gap-2">
-                  <label class="sr-only" for="mode-{profile.app_id}">Default mode for {profile.app_id}</label>
-                  <select
-                    id="mode-{profile.app_id}"
-                    class="bg-surface-container-high text-on-surface font-body-default text-sm pl-3 pr-8 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:opacity-50 disabled:cursor-not-allowed min-h-[36px]"
-                    bind:value={profile.mode}
-                    onchange={commit}
-                    disabled={!loaded}
-                  >
-                    {#each modes as mode}
-                      <option value={mode}>{mode}</option>
-                    {/each}
-                  </select>
-                </div>
                 <label class="flex items-center gap-2 text-sm text-on-surface cursor-pointer select-none min-h-[36px]">
                   <input
                     type="checkbox"
@@ -220,41 +199,23 @@
           </div>
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div class="flex flex-col gap-1.5">
-            <label class="font-body-default text-body-default text-on-surface font-medium" for="new-app-id">
-              Application ID
-            </label>
-            <input
-              id="new-app-id"
-              class="min-h-[36px] bg-surface-container-high text-on-surface font-mono text-sm px-3 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:opacity-50 disabled:cursor-not-allowed placeholder:font-sans placeholder:text-on-surface-variant/60"
-              type="text"
-              placeholder="e.g. code, slack, org.gnome.Terminal"
-              bind:value={newAppId}
-              disabled={!loaded}
-              aria-invalid={newAppId.trim().length > 0 && !addValidation.valid}
-              aria-describedby={newAppId.trim().length > 0 && !addValidation.valid && addValidation.error ? "app-id-error" : undefined}
-            />
-            {#if newAppId.trim().length > 0 && !addValidation.valid && addValidation.error}
-              <span id="app-id-error" class="font-body-muted text-xs text-error" role="alert">{addValidation.error}</span>
-            {/if}
-          </div>
-
-          <div class="flex flex-col gap-1.5">
-            <label class="font-body-default text-body-default text-on-surface font-medium" for="new-mode">
-              Default mode
-            </label>
-            <select
-              id="new-mode"
-              class="min-h-[36px] bg-surface-container-high text-on-surface font-body-default text-sm pl-3 pr-8 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:opacity-50 disabled:cursor-not-allowed"
-              bind:value={newMode}
-              disabled={!loaded}
-            >
-              {#each modes as mode}
-                <option value={mode}>{mode}</option>
-              {/each}
-            </select>
-          </div>
+        <div class="flex flex-col gap-1.5">
+          <label class="font-body-default text-body-default text-on-surface font-medium" for="new-app-id">
+            Application ID
+          </label>
+          <input
+            id="new-app-id"
+            class="min-h-[36px] bg-surface-container-high text-on-surface font-mono text-sm px-3 py-1.5 rounded-lg border border-outline-variant/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:opacity-50 disabled:cursor-not-allowed placeholder:font-sans placeholder:text-on-surface-variant/60"
+            type="text"
+            placeholder="e.g. code, slack, org.gnome.Terminal"
+            bind:value={newAppId}
+            disabled={!loaded}
+            aria-invalid={newAppId.trim().length > 0 && !addValidation.valid}
+            aria-describedby={newAppId.trim().length > 0 && !addValidation.valid && addValidation.error ? "app-id-error" : undefined}
+          />
+          {#if newAppId.trim().length > 0 && !addValidation.valid && addValidation.error}
+            <span id="app-id-error" class="font-body-muted text-xs text-error" role="alert">{addValidation.error}</span>
+          {/if}
         </div>
 
         <div class="flex items-center justify-between gap-4 pt-2 border-t border-outline-variant/30 flex-wrap">

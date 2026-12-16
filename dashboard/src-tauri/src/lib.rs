@@ -49,20 +49,16 @@ async fn list_history(
     limit: u32,
     from_day: Option<String>,
     to_day: Option<String>,
-    mode: Option<String>,
     app_id: Option<String>,
     src_lang: Option<String>,
 ) -> Result<Vec<HistoryEntry>, String> {
     let from_day = from_day.unwrap_or_default();
     let to_day = to_day.unwrap_or_default();
-    let mode = mode.unwrap_or_default();
     let app_id = app_id.unwrap_or_default();
     let src_lang = src_lang.unwrap_or_default();
     daemon_proxy()
         .await?
-        .history(
-            &query, offset, limit, &from_day, &to_day, &mode, &app_id, &src_lang,
-        )
+        .history(&query, offset, limit, &from_day, &to_day, &app_id, &src_lang)
         .await
         .map_err(|e| format!("History: {e}"))
 }
@@ -89,22 +85,22 @@ async fn read_audio(id: i64) -> Result<Vec<u8>, String> {
 
 /// New history row from retained audio (`Retranscribe`). Does not paste.
 #[tauri::command]
-async fn retranscribe(id: i64, mode: String, model_id: String) -> Result<i64, String> {
+async fn retranscribe(id: i64, model_id: String) -> Result<i64, String> {
     daemon_proxy()
         .await?
-        .retranscribe(id, &mode, &model_id)
+        .retranscribe(id, &model_id)
         .await
         .map_err(|e| format!("Retranscribe: {e}"))
 }
 
 /// New history row from one media file (`Transcribe`). Does not paste.
 ///
-/// Empty `mode` is the session mode. Empty `dst_lang` stays English.
+/// Empty `dst_lang` stays English.
 #[tauri::command]
-async fn transcribe_file(path: String, mode: String, dst_lang: String) -> Result<i64, String> {
+async fn transcribe_file(path: String, dst_lang: String) -> Result<i64, String> {
     daemon_proxy()
         .await?
-        .transcribe(&path, &mode, &dst_lang)
+        .transcribe(&path, &dst_lang)
         .await
         .map_err(|e| format!("Transcribe: {e}"))
 }
@@ -176,19 +172,17 @@ fn load_config() -> Result<DashboardConfig, String> {
     config::load_config()
 }
 
-/// `Paused` and `Mode` as already exposed on `dev.narad.Daemon`. No new method.
+/// `Paused` as already exposed on `dev.narad.Daemon`.
 #[derive(serde::Serialize)]
 struct SessionStatus {
     paused: bool,
-    mode: String,
 }
 
 #[tauri::command]
 async fn session_status() -> Result<SessionStatus, String> {
     let proxy = daemon_proxy().await?;
     let paused = proxy.paused().await.map_err(|e| format!("Paused: {e}"))?;
-    let mode = proxy.mode().await.map_err(|e| format!("Mode: {e}"))?;
-    Ok(SessionStatus { paused, mode })
+    Ok(SessionStatus { paused })
 }
 
 /// Set the daemon `Paused` property now. This is not a config.toml key.

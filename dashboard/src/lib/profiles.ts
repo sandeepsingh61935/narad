@@ -1,11 +1,11 @@
 import type { AppProfile } from "./config";
 
 export const POPULAR_APP_SUGGESTIONS = [
-  { app_id: "code", name: "VS Code", mode: "code", paste_with_shift: false },
-  { app_id: "slack", name: "Slack", mode: "email", paste_with_shift: false },
-  { app_id: "org.gnome.Terminal", name: "Terminal", mode: "plain", paste_with_shift: true },
-  { app_id: "obsidian", name: "Obsidian", mode: "bullet", paste_with_shift: false },
-  { app_id: "discord", name: "Discord", mode: "email", paste_with_shift: false },
+  { app_id: "code", name: "VS Code", paste_with_shift: false },
+  { app_id: "slack", name: "Slack", paste_with_shift: false },
+  { app_id: "org.gnome.Terminal", name: "Terminal", paste_with_shift: true },
+  { app_id: "obsidian", name: "Obsidian", paste_with_shift: false },
+  { app_id: "discord", name: "Discord", paste_with_shift: false },
 ] as const;
 
 export type PopularAppSuggestion = (typeof POPULAR_APP_SUGGESTIONS)[number];
@@ -54,11 +54,6 @@ export function validateProfile(
   const appId = profile.app_id?.trim() ?? "";
   if (appId.length === 0) {
     return { valid: false, error: "Application ID cannot be empty." };
-  }
-
-  const mode = profile.mode?.trim() ?? "";
-  if (mode.length === 0) {
-    return { valid: false, error: "Mode cannot be empty." };
   }
 
   const normAppId = appId.toLowerCase();

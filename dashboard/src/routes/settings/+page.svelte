@@ -10,7 +10,6 @@
     validatePrivacyDraft,
     DELETE_ALL_CONFIRMATION_PHRASE,
   } from "$lib/privacy-settings";
-  import { BUILTIN_MODES } from "$lib/modes";
   import { SAVED_NOTICE, saveDashboardConfig } from "$lib/settings-form";
   import SetupModal from "$lib/SetupModal.svelte";
 
@@ -190,11 +189,6 @@
     try {
       localStorage.setItem("narad.mode", mode);
     } catch {}
-    commit();
-  }
-
-  function toggleHandsFree() {
-    config.activation.mode_hotkeys_enabled = !config.activation.mode_hotkeys_enabled;
     commit();
   }
 
@@ -411,24 +405,6 @@
         </span>
       </div>
 
-      <div class="row">
-        <span class="row-main">
-          <span class="row-title">Mode switching hotkeys</span>
-          <span class="row-sub">Enable Ctrl+Alt+1..5 to instantly switch dictation mode presets.</span>
-        </span>
-        <button
-          type="button"
-          class="switch"
-          id="sw-mode-hotkeys"
-          role="switch"
-          aria-checked={config.activation.mode_hotkeys_enabled}
-          aria-label="Mode switching hotkeys"
-          onclick={toggleHandsFree}
-        >
-          <i></i>
-        </button>
-      </div>
-
       <a class="row" href="/hud" data-od-id="hud-direction">
         <span class="row-main">
           <span class="row-title">Floating HUD</span>
@@ -522,40 +498,9 @@
       </div>
     </div>
 
-    <!-- 3. Dictation Modes Section -->
-    <h2 class="group-label section-gap">Dictation modes</h2>
-    <div class="choice" data-od-id="deliver-mode">
-      <label>
-        <input
-          type="radio"
-          name="deliver"
-          value="insert"
-          checked={config.general.active_mode !== "copy"}
-          onchange={() => {
-            if (config.general.active_mode === "copy") config.general.active_mode = "plain";
-            commit();
-          }}
-        />
-        <strong>Insert at cursor</strong>
-        <span>Automatically type into the focused window. This is the default.</span>
-      </label>
-      <label>
-        <input
-          type="radio"
-          name="deliver"
-          value="copy"
-          checked={config.general.active_mode === "copy"}
-          onchange={() => {
-            config.general.active_mode = "copy";
-            commit();
-          }}
-        />
-        <strong>Copy to clipboard</strong>
-        <span>Leave active window untouched. You paste manually when and where you want.</span>
-      </label>
-    </div>
-
-    <div class="group section-gap">
+    <!-- 3. Delivery Section -->
+    <h2 class="group-label section-gap">Delivery</h2>
+    <div class="group">
       <div class="row">
         <span class="row-main">
           <span class="row-title">Delivery timing</span>
@@ -609,25 +554,6 @@
           >
             <option value="local_agreement">Word-by-word (LocalAgreement-2)</option>
             <option value="endpoint_phrase">End-of-phrase commits</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="row">
-        <span class="row-main">
-          <span class="row-title">Default dictation preset</span>
-          <span class="row-sub">Transformation applied to spoken transcripts.</span>
-        </span>
-        <div class="select-wrap min-w-[180px]">
-          <select
-            class="input capitalize"
-            bind:value={config.general.active_mode}
-            onchange={commit}
-          >
-            {#each BUILTIN_MODES as m}
-              <option value={m.id}>{m.name}</option>
-            {/each}
-            <option value="translation">Translation</option>
           </select>
         </div>
       </div>

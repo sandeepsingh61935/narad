@@ -6,7 +6,6 @@ export type Replacement = {
 
 export type AppProfile = {
   app_id: string;
-  mode: string;
   paste_with_shift?: boolean;
 };
 
@@ -16,7 +15,6 @@ export type DashboardConfig = {
     paste_last_hotkey: string;
     undo_last_hotkey: string;
     selection_hotkey: string;
-    mode_hotkeys_enabled: boolean;
     hold_tap_threshold_ms: number;
     wake_word_enabled: boolean;
     wake_word_phrase: string;
@@ -34,9 +32,6 @@ export type DashboardConfig = {
     delivery_mode: "streaming_live" | "batch_on_stop";
     streaming_live_preview: boolean;
     fallback_typing_strategy: "local_agreement" | "endpoint_phrase";
-  };
-  general: {
-    active_mode: string;
   };
   models: {
     asr_english: string;
@@ -62,10 +57,6 @@ export type DashboardConfig = {
   };
 };
 
-export const ACTIVE_MODES = ["plain", "email", "bullet", "code"] as const;
-
-export type ActiveMode = (typeof ACTIVE_MODES)[number];
-
 export function defaultConfig(): DashboardConfig {
   return {
     activation: {
@@ -73,7 +64,6 @@ export function defaultConfig(): DashboardConfig {
       paste_last_hotkey: "Ctrl+Alt+V",
       undo_last_hotkey: "Ctrl+Alt+Z",
       selection_hotkey: "Ctrl+Alt+R",
-      mode_hotkeys_enabled: true,
       hold_tap_threshold_ms: 250,
       wake_word_enabled: false,
       wake_word_phrase: "hey narad",
@@ -89,9 +79,6 @@ export function defaultConfig(): DashboardConfig {
       delivery_mode: "streaming_live",
       streaming_live_preview: true,
       fallback_typing_strategy: "local_agreement",
-    },
-    general: {
-      active_mode: "plain",
     },
     models: {
       asr_english: "parakeet-ctc-110m-int8",

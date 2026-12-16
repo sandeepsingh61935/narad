@@ -14,12 +14,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pageSource = readFileSync(join(here, "../routes/+page.svelte"), "utf8");
 
 
-test("prepareHistoryFilter trims all fields and keeps valid dates and modes", () => {
+test("prepareHistoryFilter trims all fields and keeps valid dates", () => {
   const draft: HistoryFilterDraft = {
     query: "  meeting notes  ",
     from_day: " 2026-10-01 ",
     to_day: " 2026-10-15 ",
-    mode: " email ",
     app_id: " org.gnome.TextEditor ",
     src_lang: " en ",
   };
@@ -30,7 +29,6 @@ test("prepareHistoryFilter trims all fields and keeps valid dates and modes", ()
       query: "meeting notes",
       from_day: "2026-10-01",
       to_day: "2026-10-15",
-      mode: "email",
       app_id: "org.gnome.TextEditor",
       src_lang: "en",
     });
@@ -43,7 +41,6 @@ test("prepareHistoryFilter flags invalid date format", () => {
     query: "",
     from_day: "10/01/2026",
     to_day: "",
-    mode: "",
     app_id: "",
     src_lang: "",
   });
@@ -58,7 +55,6 @@ test("prepareHistoryFilter detects reversed date range without throwing", () => 
     query: "",
     from_day: "2026-10-15",
     to_day: "2026-10-01",
-    mode: "",
     app_id: "",
     src_lang: "",
   });
@@ -68,27 +64,11 @@ test("prepareHistoryFilter detects reversed date range without throwing", () => 
   }
 });
 
-test("prepareHistoryFilter rejects unknown mode", () => {
-  const res = prepareHistoryFilter({
-    query: "",
-    from_day: "",
-    to_day: "",
-    mode: "supermode",
-    app_id: "",
-    src_lang: "",
-  });
-  assert.equal(res.ok, false);
-  if (!res.ok) {
-    assert.match(res.error, /unknown mode/i);
-  }
-});
-
 test("isFilterNarrowed detects any active filter field", () => {
   assert.equal(
     isFilterNarrowed({
       from_day: "",
       to_day: "",
-      mode: "",
       app_id: "",
       src_lang: "",
     }),
@@ -98,7 +78,6 @@ test("isFilterNarrowed detects any active filter field", () => {
     isFilterNarrowed({
       from_day: "2026-10-01",
       to_day: "",
-      mode: "",
       app_id: "",
       src_lang: "",
     }),
@@ -108,8 +87,7 @@ test("isFilterNarrowed detects any active filter field", () => {
     isFilterNarrowed({
       from_day: "",
       to_day: "",
-      mode: "code",
-      app_id: "",
+      app_id: "code",
       src_lang: "",
     }),
     true,
@@ -121,7 +99,6 @@ test("filterCacheKey generates unique key for cache busting", () => {
     query: "hello",
     from_day: "2026-10-01",
     to_day: "2026-10-02",
-    mode: "plain",
     app_id: "gedit",
     src_lang: "en",
   });
@@ -129,16 +106,15 @@ test("filterCacheKey generates unique key for cache busting", () => {
     query: "hello",
     from_day: "2026-10-01",
     to_day: "2026-10-03",
-    mode: "plain",
     app_id: "gedit",
     src_lang: "en",
   });
   assert.notEqual(key1, key2);
 });
 
-test("history page uses prepareHistoryFilter and active mode options", () => {
+test("history page uses prepareHistoryFilter", () => {
   assert.match(pageSource, /prepareHistoryFilter/);
-  assert.match(pageSource, /ACTIVE_MODES/);
-  assert.match(pageSource, /All modes/);
+  assert.equal(pageSource.includes("ACTIVE_MODES"), false);
+  assert.equal(pageSource.includes("All modes"), false);
 });
 

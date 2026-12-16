@@ -8,11 +8,10 @@ import { prepareConfigForSave } from "./prepare-config.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-test("a valid edit rounds the threshold and trims hotkey, mode, and model id", () => {
+test("a valid edit rounds the threshold and trims hotkey and model id", () => {
   const input = defaultConfig();
   input.activation.dictate_hotkey = "  Ctrl+Alt+D  ";
   input.activation.hold_tap_threshold_ms = 250.6;
-  input.general.active_mode = "  email  ";
   input.models.asr_english = "  parakeet-ctc-110m-int8  ";
   input.audio.sounds_enabled = false;
 
@@ -22,22 +21,10 @@ test("a valid edit rounds the threshold and trims hotkey, mode, and model id", (
   if (!result.ok) return;
   assert.equal(result.config.activation.hold_tap_threshold_ms, 251);
   assert.equal(result.config.activation.dictate_hotkey, "Ctrl+Alt+D");
-  assert.equal(result.config.general.active_mode, "email");
   assert.equal(result.config.models.asr_english, "parakeet-ctc-110m-int8");
   assert.equal(result.config.audio.sounds_enabled, false);
   assert.equal(result.config.audio.auto_stop_silence_secs, 2);
   assert.equal(result.config.audio.max_duration_secs, 300);
-});
-
-test("a blank mode becomes plain", () => {
-  const input = defaultConfig();
-  input.general.active_mode = "   ";
-
-  const result = prepareConfigForSave(input);
-
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.config.general.active_mode, "plain");
 });
 
 test("a zero threshold stays zero", () => {
@@ -79,24 +66,20 @@ test("a settings save keeps the paste-last hotkey", () => {
   assert.equal(result.config.activation.paste_last_hotkey, "Ctrl+Alt+V");
   assert.equal(result.config.activation.undo_last_hotkey, "Ctrl+Alt+Z");
   assert.equal(result.config.activation.selection_hotkey, "Ctrl+Alt+R");
-  assert.equal(result.config.activation.mode_hotkeys_enabled, true);
   assert.equal(result.config.activation.hold_tap_threshold_ms, 250);
 });
 
-test("a settings save keeps the selection hotkey and mode hotkeys toggle", () => {
+test("a settings save keeps the selection hotkey", () => {
   const input = defaultConfig();
   assert.equal(input.activation.selection_hotkey, "Ctrl+Alt+R");
-  assert.equal(input.activation.mode_hotkeys_enabled, true);
 
   input.activation.selection_hotkey = "  Ctrl+Shift+R  ";
-  input.activation.mode_hotkeys_enabled = false;
 
   const result = prepareConfigForSave(input);
 
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.config.activation.selection_hotkey, "Ctrl+Shift+R");
-  assert.equal(result.config.activation.mode_hotkeys_enabled, false);
 });
 
 test("a settings save keeps the mic target", () => {
@@ -262,25 +245,10 @@ test("zero audio limits stay off and retention days parse", () => {
   assert.equal(zero.config.history.audio_retention_days, 0);
 });
 
-test("an unknown mode is rejected", () => {
-  const input = defaultConfig();
-  input.general.active_mode = "notes";
-
-  const result = prepareConfigForSave(input);
-
-  assert.deepEqual(result, { ok: false, error: "unknown mode: notes" });
-});
-
-test("the modes page lists the four modes and privacy drops the mock copy", () => {
-  const modes = readFileSync(join(here, "../routes/settings/modes/+page.svelte"), "utf8");
+test("privacy, audio, and dictionary pages match SAVED_NOTICE and settings-form", () => {
   const privacy = readFileSync(join(here, "../routes/settings/privacy/+page.svelte"), "utf8");
-  for (const mode of ["plain", "email", "bullet", "code"]) {
-    assert.ok(modes.includes(`"${mode}"`), `modes page missing ${mode}`);
-  }
-  for (const source of [modes, privacy]) {
-    assert.equal(source.includes("FLAC"), false);
-    assert.equal(source.includes("30 days"), false);
-  }
+  assert.equal(privacy.includes("FLAC"), false);
+  assert.equal(privacy.includes("30 days"), false);
   assert.ok(privacy.includes("WAV"));
   assert.ok(privacy.includes("set_paused"));
   assert.ok(privacy.includes("session_status"));
@@ -298,7 +266,6 @@ test("the modes page lists the four modes and privacy drops the mock copy", () =
   assert.ok(audio.includes("Wake word"));
   assert.ok(audio.includes("Listen for 'Hey Narad' in background. Keeps microphone open."));
 
-
   const dictionary = readFileSync(join(here, "../routes/dictionary/+page.svelte"), "utf8");
   assert.ok(dictionary.includes("vocabulary"));
   assert.ok(dictionary.includes("replacements"));
@@ -306,7 +273,7 @@ test("the modes page lists the four modes and privacy drops the mock copy", () =
   const notice = "Saved. The daemon reads this config on its next start.";
   const form = readFileSync(join(here, "settings-form.ts"), "utf8");
   assert.ok(form.includes(notice));
-  for (const page of [modes, privacy, audio, dictionary]) {
+  for (const page of [privacy, audio, dictionary]) {
     assert.ok(page.includes("SAVED_NOTICE"));
   }
 
@@ -329,10 +296,10 @@ test("a non-numeric threshold is rejected", () => {
 test("a settings save cleans and deduplicates profiles", () => {
   const input = defaultConfig();
   input.profiles = [
-    { app_id: "  code  ", mode: "  code  ", paste_with_shift: false },
-    { app_id: "   ", mode: "plain" },
-    { app_id: "org.gnome.Terminal", mode: "plain", paste_with_shift: true },
-    { app_id: "CODE", mode: "bullet" }, // duplicate, should be dropped
+    { app_id: "  code  ", paste_with_shift: false },
+    { app_id: "   " },
+    { app_id: "org.gnome.Terminal", paste_with_shift: true },
+    { app_id: "CODE" }, // duplicate, should be dropped
   ];
 
   const result = prepareConfigForSave(input);
@@ -340,8 +307,8 @@ test("a settings save cleans and deduplicates profiles", () => {
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.deepEqual(result.config.profiles, [
-    { app_id: "code", mode: "code" },
-    { app_id: "org.gnome.Terminal", mode: "plain", paste_with_shift: true },
+    { app_id: "code" },
+    { app_id: "org.gnome.Terminal", paste_with_shift: true },
   ]);
 });
 

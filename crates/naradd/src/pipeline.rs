@@ -11,7 +11,10 @@ use narad_dbus::{ModelInfo, ModelTelemetry, SessionState, OBJECT_PATH};
 use tracing::{debug, info, trace, warn};
 use zbus::Connection;
 
-use crate::asr::{self, AsrEngine, LocalAgreementTracker, Tier2ClauseFn, TwoTierAsrEngine};
+use crate::asr::{
+    self, AsrEngine, LocalAgreementTracker, OfflineAsrBackend, StreamingAsrBackend,
+    StreamingSession, Tier2ClauseFn, TwoTierAsrEngine, VadBackend,
+};
 use crate::audio::{self, CaptureHandle};
 use crate::config::{DictationDeliveryMode, FallbackTypingStrategy, NaradConfig};
 use crate::context;
@@ -113,14 +116,14 @@ struct PipelineInner {
     config: NaradConfig,
     state: Mutex<SessionRuntime>,
     store: Mutex<HistoryStore>,
-    asr: Mutex<Option<Arc<AsrEngine>>>,
-    online_asr: Mutex<Option<crate::asr::OnlineAsrEngine>>,
+    asr: Mutex<Option<Arc<dyn OfflineAsrBackend>>>,
+    online_asr: Mutex<Option<Arc<dyn StreamingAsrBackend>>>,
     /// Tier-1 streaming engine paired dynamically with active offline Tier-2 (FR-ASR-7).
     two_tier: Mutex<Option<TwoTierAsrEngine>>,
     /// Test/CI injectable Tier-2 clause decoder (takes precedence when set).
     tier2_override: Mutex<Option<Tier2ClauseFn>>,
     /// Neural Silero VAD gate (energy fallback when model absent).
-    vad: Arc<crate::vad::VadGate>,
+    vad: Arc<dyn VadBackend>,
     ibus_engine: Arc<Mutex<crate::ibus::IbusEngineState>>,
     ibus_bridge: crate::ibus::IbusBridgeHandle,
     extensions: ExtensionRegistry,
@@ -213,36 +216,31 @@ impl PipelineHandle {
         asr: Option<AsrEngine>,
         audio_dir: PathBuf,
     ) -> Self {
-        let wake_spotter = if config.activation.wake_word_enabled {
-            Some(WakeWordSpotter::new(
-                &config.activation.wake_word_phrase,
-                crate::wakeword::DEFAULT_CONFIDENCE_THRESHOLD,
-            ))
-        } else {
-            None
-        };
-        let asr_arc = asr.map(Arc::new);
+        let asr_arc: Option<Arc<dyn OfflineAsrBackend>> =
+            asr.map(|engine| Arc::new(engine) as Arc<dyn OfflineAsrBackend>);
         let effective_active_model = asr_arc
             .as_ref()
-            .map(|a| a.model_id.clone())
+            .map(|a| a.model_id().to_string())
             .unwrap_or_else(|| config.models.asr_english.clone());
 
         // Skip eager Tier-2 pairing under unit tests (CI); inject via set_tier2_override.
         let (online_asr, two_tier) = if cfg!(test) {
             (
-                crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID),
+                crate::asr::try_load_streaming_backend(crate::asr::DEFAULT_ONLINE_ASR_ID),
                 None,
             )
         } else if asr::is_streaming_model_id(&effective_active_model) {
-            let online = crate::asr::try_load_online(&effective_active_model)
-                .or_else(|| crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID));
+            let online = crate::asr::try_load_streaming_backend(&effective_active_model)
+                .or_else(|| {
+                    crate::asr::try_load_streaming_backend(crate::asr::DEFAULT_ONLINE_ASR_ID)
+                });
             (online, None)
         } else if config.audio.streaming_live_preview {
-            let tier1 = crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID);
+            let tier1 = crate::asr::try_load_streaming_backend(crate::asr::DEFAULT_ONLINE_ASR_ID);
             let tier2 = asr_arc
                 .as_ref()
                 .map(Arc::clone)
-                .or_else(|| crate::asr::try_load(crate::asr::DEFAULT_TIER2_ASR_ID).map(Arc::new));
+                .or_else(|| crate::asr::try_load_offline_backend(crate::asr::DEFAULT_TIER2_ASR_ID));
             match (tier1, tier2) {
                 (Some(t1), Some(t2)) => (None, Some(TwoTierAsrEngine::from_engines(t1, t2))),
                 (Some(t1), None) => (Some(t1), None),
@@ -252,7 +250,46 @@ impl PipelineHandle {
             (None, None)
         };
 
-        let model_loaded = asr_arc.is_some()
+        let vad: Arc<dyn VadBackend> = Arc::new(if cfg!(test) {
+            crate::vad::VadGate::energy_only()
+        } else {
+            crate::vad::VadGate::new()
+        });
+
+        Self::with_backends(
+            config,
+            store,
+            asr_arc,
+            online_asr,
+            two_tier,
+            vad,
+            audio_dir,
+        )
+    }
+
+    /// Construct a pipeline directly from abstract ASR and VAD trait backends.
+    pub fn with_backends(
+        config: NaradConfig,
+        store: HistoryStore,
+        asr: Option<Arc<dyn OfflineAsrBackend>>,
+        online_asr: Option<Arc<dyn StreamingAsrBackend>>,
+        two_tier: Option<TwoTierAsrEngine>,
+        vad: Arc<dyn VadBackend>,
+        audio_dir: PathBuf,
+    ) -> Self {
+        let wake_spotter = if config.activation.wake_word_enabled {
+            Some(WakeWordSpotter::new(
+                &config.activation.wake_word_phrase,
+                crate::wakeword::DEFAULT_CONFIDENCE_THRESHOLD,
+            ))
+        } else {
+            None
+        };
+        let effective_active_model = asr
+            .as_ref()
+            .map(|a| a.model_id().to_string())
+            .unwrap_or_else(|| config.models.asr_english.clone());
+        let model_loaded = asr.is_some()
             || two_tier.is_some()
             || (online_asr.is_some() && asr::is_streaming_model_id(&effective_active_model));
         let (rss_mb, peak_rss_mb) = read_linux_memory_mb();
@@ -302,15 +339,11 @@ impl PipelineHandle {
                     latest_partial: String::new(),
                 }),
                 store: Mutex::new(store),
-                asr: Mutex::new(asr_arc),
+                asr: Mutex::new(asr),
                 online_asr: Mutex::new(online_asr),
                 two_tier: Mutex::new(two_tier),
                 tier2_override: Mutex::new(None),
-                vad: Arc::new(if cfg!(test) {
-                    crate::vad::VadGate::energy_only()
-                } else {
-                    crate::vad::VadGate::new()
-                }),
+                vad,
                 ibus_engine,
                 ibus_bridge,
                 extensions: ExtensionRegistry::new(),
@@ -551,7 +584,7 @@ impl PipelineHandle {
             if let Ok(mut asr_guard) = self.inner.asr.lock() {
                 *asr_guard = None;
             }
-            let new_online = crate::asr::OnlineAsrEngine::load(model_id_clean)
+            let new_online = crate::asr::load_streaming_backend(model_id_clean)
                 .map_err(|e| format!("failed to load streaming model '{model_id_clean}': {e}"))?;
             let mut online_guard = self
                 .inner
@@ -560,13 +593,13 @@ impl PipelineHandle {
                 .map_err(|e| format!("online_asr lock: {e}"))?;
             *online_guard = Some(new_online);
         } else {
-            // Preserve warm Zipformer Tier-1 across offline swaps, and drop old offline weights first.
+            // Preserve warm Tier-1 across offline swaps, and drop old offline weights first.
             let preserved_tier1 = self
                 .inner
                 .two_tier
                 .lock()
                 .ok()
-                .and_then(|mut g| g.take().map(|tt| tt.tier1))
+                .and_then(|mut g| g.take().map(|tt| Arc::clone(&tt.tier1)))
                 .or_else(|| {
                     self.inner
                         .online_asr
@@ -578,18 +611,17 @@ impl PipelineHandle {
                 *asr_guard = None;
             }
 
-            let new_engine = Arc::new(
-                crate::asr::AsrEngine::load(model_id_clean)
-                    .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?,
-            );
+            let new_engine = crate::asr::load_offline_backend(model_id_clean)
+                .map_err(|e| format!("failed to load '{model_id_clean}': {e}"))?;
             {
                 let mut asr_guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
                 *asr_guard = Some(Arc::clone(&new_engine));
             }
 
             if self.inner.config.audio.streaming_live_preview {
-                let tier1 = preserved_tier1
-                    .or_else(|| crate::asr::try_load_online(crate::asr::DEFAULT_ONLINE_ASR_ID));
+                let tier1 = preserved_tier1.or_else(|| {
+                    crate::asr::try_load_streaming_backend(crate::asr::DEFAULT_ONLINE_ASR_ID)
+                });
                 if let Some(t1) = tier1 {
                     if let Ok(mut tt) = self.inner.two_tier.lock() {
                         *tt = Some(TwoTierAsrEngine::from_engines(t1, new_engine));
@@ -737,7 +769,7 @@ impl PipelineHandle {
             model_id_clean.contains("streaming") || dir.to_string_lossy().contains("streaming");
 
         let decode_ms = if is_streaming {
-            let engine = crate::asr::OnlineAsrEngine::load(&model_id_clean)
+            let engine = crate::asr::load_streaming_backend(&model_id_clean)
                 .map_err(|e| format!("benchmark load failed: {e}"))?;
             let t0 = Instant::now();
             let _ = engine
@@ -751,7 +783,7 @@ impl PipelineHandle {
                 .asr
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|e| e.model_id == model_id_clean))
+                .and_then(|g| g.as_ref().map(|e| e.model_id() == model_id_clean))
                 .unwrap_or(false);
             if resident_matches {
                 let guard = self.inner.asr.lock().map_err(|e| format!("asr lock: {e}"))?;
@@ -762,7 +794,7 @@ impl PipelineHandle {
                     .map_err(|e| format!("benchmark decode failed: {e}"))?;
                 t0.elapsed().as_secs_f64() * 1000.0
             } else {
-                let engine = crate::asr::AsrEngine::load(&model_id_clean)
+                let engine = crate::asr::load_offline_backend(&model_id_clean)
                     .map_err(|e| format!("benchmark load failed: {e}"))?;
                 let t0 = Instant::now();
                 let _ = engine
@@ -2006,64 +2038,38 @@ impl PipelineHandle {
         }
     }
 
-    fn create_online_stream(&self) -> Option<crate::asr::OnlineAsrStream> {
-        if let Ok(mut tt) = self.inner.two_tier.lock() {
-            if let Some(engine) = tt.as_mut() {
-                return engine.tier1.create_stream().ok();
+    fn create_online_stream(&self) -> Option<Box<dyn StreamingSession>> {
+        if let Ok(tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_ref() {
+                return engine.tier1.create_session().ok();
             }
         }
         let asr_guard = self.inner.online_asr.lock().ok()?;
-        asr_guard.as_ref()?.create_stream().ok()
+        asr_guard.as_ref()?.create_session().ok()
     }
 
-    fn reset_online_stream(&self, stream: &mut crate::asr::OnlineAsrStream) {
-        if let Ok(tt) = self.inner.two_tier.lock() {
-            if let Some(engine) = tt.as_ref() {
-                stream.reset(engine.tier1.recognizer());
-                return;
-            }
-        }
-        if let Ok(asr_guard) = self.inner.online_asr.lock() {
-            if let Some(engine) = asr_guard.as_ref() {
-                stream.reset(engine.recognizer());
-            }
-        }
+    fn reset_online_stream(&self, stream: &mut dyn StreamingSession) {
+        stream.reset();
     }
 
-    fn decode_online_stream(&self, stream: &mut crate::asr::OnlineAsrStream) -> Option<String> {
-        if let Ok(tt) = self.inner.two_tier.lock() {
-            if let Some(engine) = tt.as_ref() {
-                return stream.decode(engine.tier1.recognizer());
-            }
-        }
-        let asr_guard = self.inner.online_asr.lock().ok()?;
-        stream.decode(asr_guard.as_ref()?.recognizer())
+    fn decode_online_stream(&self, stream: &mut dyn StreamingSession) -> Option<String> {
+        stream.decode()
     }
 
-    fn online_stream_is_endpoint(&self, stream: &crate::asr::OnlineAsrStream) -> bool {
-        if let Ok(tt) = self.inner.two_tier.lock() {
-            if let Some(engine) = tt.as_ref() {
-                return engine.tier1.is_endpoint(stream);
-            }
-        }
-        if let Ok(asr_guard) = self.inner.online_asr.lock() {
-            if let Some(engine) = asr_guard.as_ref() {
-                return engine.is_endpoint(stream);
-            }
-        }
-        false
+    fn online_stream_is_endpoint(&self, stream: &dyn StreamingSession) -> bool {
+        stream.is_endpoint()
     }
 
     fn set_online_context_trie(&self, trie: Arc<crate::asr::ContextBiasingTrie>) {
-        if let Ok(mut tt) = self.inner.two_tier.lock() {
-            if let Some(engine) = tt.as_mut() {
+        if let Ok(tt) = self.inner.two_tier.lock() {
+            if let Some(engine) = tt.as_ref() {
                 engine.store_trie(Arc::clone(&trie));
                 engine.tier1.set_context_trie(Arc::clone(&trie));
                 return;
             }
         }
-        if let Ok(mut asr_guard) = self.inner.online_asr.lock() {
-            if let Some(engine) = asr_guard.as_mut() {
+        if let Ok(asr_guard) = self.inner.online_asr.lock() {
+            if let Some(engine) = asr_guard.as_ref() {
                 engine.set_context_trie(trie);
             }
         }
@@ -2821,20 +2827,20 @@ impl PipelineHandle {
                 .two_tier
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|e| e.tier2.model_id.clone()))
+                .and_then(|g| g.as_ref().map(|e| e.tier2.model_id().to_string()))
                 .or_else(|| {
                     self.inner
                         .asr
                         .lock()
                         .ok()
-                        .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                        .and_then(|g| g.as_ref().map(|e| e.model_id().to_string()))
                 })
                 .or_else(|| {
                     self.inner
                         .online_asr
                         .lock()
                         .ok()
-                        .and_then(|g| g.as_ref().map(|e| e.model_id.clone()))
+                        .and_then(|g| g.as_ref().map(|e| e.model_id().to_string()))
                 })
                 .unwrap_or(active_id_snapshot);
             let history_id = self.record_entry(
@@ -2898,14 +2904,14 @@ impl PipelineHandle {
             let is_streaming_target = target_model_id.contains("streaming");
             if !is_streaming_target {
                 let needs_reload = match asr_guard.as_ref() {
-                    Some(engine) => engine.model_id != target_model_id,
+                    Some(engine) => engine.model_id() != target_model_id,
                     None => true,
                 };
                 if needs_reload {
-                    match AsrEngine::load(&target_model_id) {
+                    match crate::asr::load_offline_backend(&target_model_id) {
                         Ok(engine) => {
                             info!(model_id = %target_model_id, "dynamically loaded configured ASR model");
-                            *asr_guard = Some(Arc::new(engine));
+                            *asr_guard = Some(engine);
                         }
                         Err(e) => {
                             warn!(error = %e, model_id = %target_model_id, "failed to load configured ASR model; clearing resident model");
@@ -2933,7 +2939,7 @@ impl PipelineHandle {
                         Ok(text) => {
                             return Ok(Some((
                                 text,
-                                tt.tier2.model_id.clone(),
+                                tt.tier2.model_id().to_string(),
                                 t0.elapsed().as_secs_f64() * 1000.0,
                             )));
                         }
@@ -2949,7 +2955,7 @@ impl PipelineHandle {
                         Ok(text) => {
                             return Ok(Some((
                                 text,
-                                online.model_id.clone(),
+                                online.model_id().to_string(),
                                 t0.elapsed().as_secs_f64() * 1000.0,
                             )));
                         }
@@ -3648,7 +3654,7 @@ impl PipelineHandle {
             .lock()
             .map_err(|err| format!("asr lock: {err}"))?;
         match guard.as_ref() {
-            Some(engine) => Ok(engine.model_id.clone()),
+            Some(engine) => Ok(engine.model_id().to_string()),
             None => Err("model is not loaded".into()),
         }
     }
@@ -3807,7 +3813,7 @@ impl PipelineHandle {
             .lock()
             .map_err(|err| format!("asr lock: {err}"))?;
         match guard.as_ref() {
-            Some(engine) if engine.model_id == model_id => Ok(()),
+            Some(engine) if engine.model_id() == model_id => Ok(()),
             _ => Err("model is not loaded".into()),
         }
     }
@@ -3822,7 +3828,7 @@ impl PipelineHandle {
         let engine = guard
             .as_ref()
             .ok_or_else(|| "model is not loaded".to_string())?;
-        if engine.model_id != model_id {
+        if engine.model_id() != model_id {
             return Err("model is not loaded".into());
         }
         engine
@@ -6731,6 +6737,182 @@ mod tests {
         assert!(!plain_out.to_ascii_lowercase().contains("i'm sorry"));
         assert!(!clean_out.to_ascii_lowercase().contains("i'm sorry"));
         assert!(!clean_out.contains("Editor"));
+    }
+
+    #[tokio::test]
+    async fn mock_backends_run_offline_and_streaming_paths_without_sherpa() {
+        use std::path::{Path, PathBuf};
+        use crate::asr::{
+            BackendCapabilities, ContextBiasingTrie, ModelFormat, ProsodicEvent,
+            ProsodicPunctuationAction,
+        };
+
+        struct MockOffline;
+        impl OfflineAsrBackend for MockOffline {
+            fn model_id(&self) -> &str {
+                "mock-offline-ort"
+            }
+            fn model_dir(&self) -> &Path {
+                Path::new("/tmp/mock-offline-ort")
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    runtime_id: "onnxruntime",
+                    format: ModelFormat::Ort,
+                    supports_hotwords: true,
+                    streaming_native: false,
+                }
+            }
+            fn transcribe_with_hotwords(
+                &self,
+                samples: &[f32],
+                _sample_rate: i32,
+                hotwords: Option<&str>,
+            ) -> anyhow::Result<String> {
+                Ok(format!("mock offline {} hw={}", samples.len(), hotwords.is_some()))
+            }
+        }
+
+        struct MockSession {
+            samples_seen: usize,
+            mode: String,
+            trie: Option<Arc<ContextBiasingTrie>>,
+        }
+        impl StreamingSession for MockSession {
+            fn set_context_trie(&mut self, trie: Arc<ContextBiasingTrie>) {
+                self.trie = Some(trie);
+            }
+            fn context_trie(&self) -> Option<&Arc<ContextBiasingTrie>> {
+                self.trie.as_ref()
+            }
+            fn set_mode(&mut self, mode: &str) {
+                self.mode = mode.to_string();
+            }
+            fn feed_prosodic_event(&mut self, _event: ProsodicEvent) -> Option<ProsodicPunctuationAction> {
+                None
+            }
+            fn feed_prosodic_pause(&mut self, _duration: Duration) -> Option<ProsodicPunctuationAction> {
+                None
+            }
+            fn accept_waveform(&mut self, _sample_rate: u32, samples: &[f32]) {
+                self.samples_seen += samples.len();
+            }
+            fn decode(&mut self) -> Option<String> {
+                if self.samples_seen > 0 {
+                    Some(format!("streamed {}", self.samples_seen))
+                } else {
+                    None
+                }
+            }
+            fn finish(&mut self) -> String {
+                self.decode().unwrap_or_default()
+            }
+            fn reset(&mut self) {
+                self.samples_seen = 0;
+            }
+            fn is_endpoint(&self) -> bool {
+                self.samples_seen >= 3200
+            }
+        }
+
+        struct MockStreaming {
+            trie: std::sync::RwLock<Option<Arc<ContextBiasingTrie>>>,
+        }
+        impl StreamingAsrBackend for MockStreaming {
+            fn model_id(&self) -> &str {
+                "mock-streaming-nnef"
+            }
+            fn model_dir(&self) -> &Path {
+                Path::new("/tmp/mock-streaming-nnef")
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    runtime_id: "tract",
+                    format: ModelFormat::Nnef,
+                    supports_hotwords: false,
+                    streaming_native: true,
+                }
+            }
+            fn create_session(&self) -> anyhow::Result<Box<dyn StreamingSession>> {
+                Ok(Box::new(MockSession {
+                    samples_seen: 0,
+                    mode: "plain".to_string(),
+                    trie: self.context_trie(),
+                }))
+            }
+            fn create_session_with_trie(
+                &self,
+                trie: Arc<ContextBiasingTrie>,
+            ) -> anyhow::Result<Box<dyn StreamingSession>> {
+                Ok(Box::new(MockSession {
+                    samples_seen: 0,
+                    mode: "plain".to_string(),
+                    trie: Some(trie),
+                }))
+            }
+            fn set_context_trie(&self, trie: Arc<ContextBiasingTrie>) {
+                if let Ok(mut g) = self.trie.write() {
+                    *g = Some(trie);
+                }
+            }
+            fn context_trie(&self) -> Option<Arc<ContextBiasingTrie>> {
+                self.trie.read().ok().and_then(|g| g.clone())
+            }
+            fn transcribe(&self, samples: &[f32], _sample_rate: i32) -> anyhow::Result<String> {
+                Ok(format!("mock stream {}", samples.len()))
+            }
+        }
+
+        struct MockVad;
+        impl VadBackend for MockVad {
+            fn is_neural(&self) -> bool {
+                false
+            }
+            fn extract_speech_pcm(&self, samples_16k: &[f32]) -> Option<Vec<f32>> {
+                Some(samples_16k.to_vec())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::open(tmp.path().join("mock.db")).expect("store");
+        let cfg = NaradConfig::default();
+        let streaming: Arc<dyn StreamingAsrBackend> = Arc::new(MockStreaming {
+            trie: std::sync::RwLock::new(None),
+        });
+        let offline: Arc<dyn OfflineAsrBackend> = Arc::new(MockOffline);
+        let two_tier = TwoTierAsrEngine::from_engines(Arc::clone(&streaming), Arc::clone(&offline));
+        let pipe = PipelineHandle::with_backends(
+            cfg,
+            store,
+            Some(offline),
+            Some(streaming),
+            Some(two_tier),
+            Arc::new(MockVad),
+            PathBuf::from(tmp.path()),
+        );
+
+        assert_eq!(pipe.active_engine().unwrap(), "mock-offline-ort");
+        assert!(pipe.has_tier2_path());
+        pipe.set_online_context_trie(Arc::new(ContextBiasingTrie::new()));
+
+        let mut session = pipe
+            .create_online_stream()
+            .expect("mock streaming session");
+        assert!(!pipe.online_stream_is_endpoint(&*session));
+        session.accept_waveform(16_000, &[0.1f32; 3200]);
+        assert_eq!(
+            pipe.decode_online_stream(&mut *session).as_deref(),
+            Some("streamed 3200")
+        );
+        assert!(pipe.online_stream_is_endpoint(&*session));
+        pipe.reset_online_stream(&mut *session);
+        assert!(!pipe.online_stream_is_endpoint(&*session));
+
+        let clause_out = pipe
+            .transcribe_clause_pcm(vec![0.1f32; 800])
+            .await
+            .expect("mock tier2 clause");
+        assert_eq!(clause_out, "mock offline 800 hw=false");
     }
 }
 

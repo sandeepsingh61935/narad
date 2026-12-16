@@ -230,6 +230,20 @@ impl VadGate {
     }
 }
 
+/// Compatibility alias highlighting that [`VadGate`] owns the quarantined `sherpa-onnx` VAD dependency.
+#[allow(dead_code)]
+pub type SherpaVadBackend = VadGate;
+
+impl crate::asr::traits::VadBackend for VadGate {
+    fn is_neural(&self) -> bool {
+        self.is_silero_active()
+    }
+
+    fn extract_speech_pcm(&self, samples_16k: &[f32]) -> Option<Vec<f32>> {
+        VadGate::extract_speech_pcm(self, samples_16k)
+    }
+}
+
 fn extract_via_silero(det: &VoiceActivityDetector, samples_16k: &[f32]) -> Option<Vec<f32>> {
     det.reset();
     det.clear();

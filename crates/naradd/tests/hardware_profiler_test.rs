@@ -286,3 +286,31 @@ fn test_error_cases() {
         other => panic!("Expected UnknownArchitecture, got: {:?}", other),
     }
 }
+
+#[test]
+fn test_model_detection_ort_and_nnef_packs() {
+    let dir = tempdir().expect("tempdir");
+
+    // 1. .ort-only pack emits runtime = "onnxruntime" and supports Moonshine v2 files
+    let ort_dir = dir.path().join("moonshine-v2-ort");
+    fs::create_dir_all(&ort_dir).expect("create ort dir");
+    File::create(ort_dir.join("encoder_model.ort")).expect("file");
+    File::create(ort_dir.join("decoder_model_merged.ort")).expect("file");
+    File::create(ort_dir.join("tokens.txt")).expect("file");
+
+    let ort_pack = inspect_model_directory(&ort_dir).expect("inspect .ort pack");
+    assert_eq!(ort_pack.architecture(), ModelArchitecture::Moonshine);
+    assert!(ort_pack.manifest_content().contains("runtime = \"onnxruntime\""));
+    assert!(ort_pack.manifest_content().contains("encoder_model.ort"));
+
+    // 2. .nnef.tgz pack emits runtime = "tract" and resolves CTC architecture
+    let nnef_dir = dir.path().join("parakeet-ctc-110m-nnef");
+    fs::create_dir_all(&nnef_dir).expect("create nnef dir");
+    File::create(nnef_dir.join("parakeet.nnef.tgz")).expect("file");
+    File::create(nnef_dir.join("tokens.txt")).expect("file");
+
+    let nnef_pack = inspect_model_directory(&nnef_dir).expect("inspect .nnef.tgz pack");
+    assert_eq!(nnef_pack.architecture(), ModelArchitecture::Ctc);
+    assert!(nnef_pack.manifest_content().contains("runtime = \"tract\""));
+    assert!(nnef_pack.manifest_content().contains("parakeet.nnef.tgz"));
+}

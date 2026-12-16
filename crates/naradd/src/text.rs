@@ -599,25 +599,16 @@ fn parse_events(raw: &str) -> Vec<Event> {
                 i += 1 + width;
                 continue;
             }
-            if crate::itn::is_literal_number_phrase_start(&tokens, i + 1) {
-                let starts_with_month = crate::itn::is_month_word(tokens[i + 1]);
-                let mut j = i + 1;
-                while j < tokens.len()
-                    && command_at(&tokens, j).is_none()
-                    && case_style_at(&tokens, j).is_none()
-                    && (crate::itn::is_literal_number_continuation(tokens[j])
-                        || (starts_with_month
-                            && (j == i + 1
-                                || (j == i + 2 && tokens[j].eq_ignore_ascii_case("the")))))
-                {
-                    let tok = tokens[j];
-                    events.push(Event::Literal(tok.to_string()));
-                    j += 1;
-                    if matches!(tok.chars().last(), Some('.' | ',' | '?' | '!' | ';' | ':')) {
-                        break;
-                    }
+            let max_span = (i + 1..tokens.len())
+                .take_while(|&k| command_at(&tokens, k).is_none() && case_style_at(&tokens, k).is_none())
+                .count();
+            let escape_len =
+                crate::itn::literal_escape_span_len(&tokens[i + 1..i + 1 + max_span]);
+            if escape_len > 0 {
+                for k in 0..escape_len {
+                    events.push(Event::Literal(tokens[i + 1 + k].to_string()));
                 }
-                i = j;
+                i += 1 + escape_len;
                 continue;
             }
         }
@@ -1387,6 +1378,15 @@ mod tests {
                 true,
             ),
             "march third and may the first"
+        );
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "literal march twenty first and literal twenty five and hello",
+                &[],
+                &[],
+                true,
+            ),
+            "march twenty first and twenty five and hello"
         );
 
         // Code mode skips ITN cleanly; case phrases stay untouched even when ITN is enabled

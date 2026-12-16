@@ -336,4 +336,21 @@ fn test_model_detection_ort_and_nnef_packs() {
     let dual_pack = inspect_model_directory(&dual_dir).expect("inspect dual dir");
     assert_eq!(dual_pack.architecture(), ModelArchitecture::Ctc);
     assert!(dual_pack.manifest_content().contains("runtime = \"onnxruntime\""));
+
+    // 5. Folders mentioning whisper/sensevoice in names/docs without weight files fail as unknown
+    let fake_sv = dir.path().join("sense-voice-empty");
+    fs::create_dir_all(&fake_sv).expect("create fake sv");
+    File::create(fake_sv.join("readme.txt")).expect("readme");
+    assert!(matches!(
+        inspect_model_directory(&fake_sv),
+        Err(HardwareError::UnknownArchitecture(_))
+    ));
+
+    let fake_wh = dir.path().join("custom-folder");
+    fs::create_dir_all(&fake_wh).expect("create fake wh");
+    File::create(fake_wh.join("whisper-notes.txt")).expect("notes");
+    assert!(matches!(
+        inspect_model_directory(&fake_wh),
+        Err(HardwareError::UnknownArchitecture(_))
+    ));
 }

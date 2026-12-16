@@ -58,70 +58,20 @@ impl<'a> Token<'a> {
     }
 }
 
-/// True when `raw_token` begins a spoken numeric phrase eligible for `"literal"` / `"word"` escape.
-pub fn is_literal_number_start(raw_token: &str) -> bool {
-    let tok = Token::parse(raw_token);
-    is_numeric_word_or_hyphen(&tok.lower)
-}
-
-/// True when `raw_token` is a spoken month name (`"january"`..`"december"`).
-pub fn is_month_word(raw_token: &str) -> bool {
-    let tok = Token::parse(raw_token);
-    month_title(&tok.lower).is_some()
-}
-
-/// True when `tokens[idx..]` begins an escapable spoken numeric or month-ordinal phrase.
-pub fn is_literal_number_phrase_start(tokens: &[&str], idx: usize) -> bool {
-    let Some(&first) = tokens.get(idx) else {
-        return false;
-    };
-    if is_literal_number_start(first) {
-        return true;
+/// Number of leading tokens in `tokens` forming a spoken numeric/date expression eligible
+/// for `"literal"` / `"word"` escape, or `0` when the head token is not numeric.
+pub fn literal_escape_span_len(tokens: &[&str]) -> usize {
+    if tokens.is_empty() {
+        return 0;
     }
-    if is_month_word(first) {
-        let next = tokens.get(idx + 1).map(|&s| Token::parse(s));
-        if let Some(ref n) = next {
-            if n.lower == "the" {
-                return tokens
-                    .get(idx + 2)
-                    .is_some_and(|&s| {
-                        let t = Token::parse(s);
-                        parse_ordinal_word(&t.lower).is_some()
-                            || parse_hyphenated_ordinal(&t.lower).is_some()
-                    });
-            }
-            return parse_ordinal_word(&n.lower).is_some()
-                || parse_hyphenated_ordinal(&n.lower).is_some();
-        }
+    let parsed: Vec<Token<'_>> = tokens.iter().map(|&w| Token::parse(w)).collect();
+    if let Some((consumed, _)) = try_match_at(&parsed, 0) {
+        return consumed;
     }
-    false
-}
-
-/// True when `raw_token` may legally continue an escaped spoken numeric phrase.
-pub fn is_literal_number_continuation(raw_token: &str) -> bool {
-    let tok = Token::parse(raw_token);
-    is_numeric_word_or_hyphen(&tok.lower)
-        || matches!(
-            tok.lower.as_str(),
-            "oh" | "point"
-                | "and"
-                | "dollar"
-                | "dollars"
-                | "euro"
-                | "euros"
-                | "pound"
-                | "pounds"
-                | "cent"
-                | "cents"
-                | "percent"
-                | "am"
-                | "pm"
-                | "a.m."
-                | "p.m."
-                | "a.m"
-                | "p.m"
-                | "o'clock"
-        )
+    if is_numeric_word_or_hyphen(&parsed[0].lower) {
+        return 1;
+    }
+    0
 }
 
 /// Normalize spoken numbers, decimals, currencies, percentages, times, ordinals, and digit codes.
@@ -847,11 +797,13 @@ mod tests {
             "1234"
         );
         assert_eq!(normalize_text("twenty-five items"), "25 items");
+        assert_eq!(normalize_text("one billion"), "1000000000");
         assert_eq!(normalize_text("ten out of ten"), "10 out of 10");
-        // Small standalone numbers in prose stay untouched
+        // Small standalone numbers and homophones in prose stay untouched
         assert_eq!(normalize_text("that one is mine"), "that one is mine");
         assert_eq!(normalize_text("two days ago"), "two days ago");
         assert_eq!(normalize_text("wait a second please"), "wait a second please");
+        assert_eq!(normalize_text("go to the store too for a minute"), "go to the store too for a minute");
         assert_eq!(normalize_text("zero five"), "zero five");
     }
 
@@ -868,6 +820,7 @@ mod tests {
         );
         assert_eq!(normalize_text("five cents"), "5¢");
         assert_eq!(normalize_text("twenty five cents."), "25¢.");
+        assert_eq!(normalize_text("two pounds"), "£2");
         assert_eq!(normalize_text("zero five dollars"), "zero five dollars");
         assert_eq!(normalize_text("twelve euros,"), "€12,");
         assert_eq!(normalize_text("five percent"), "5%");

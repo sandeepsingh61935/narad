@@ -228,6 +228,7 @@ fn has_whisper_files(dir: &Path) -> bool {
     let mut has_enc = false;
     let mut has_dec = false;
     let mut has_prefixed_dec = false;
+    let mut has_whisper_weight = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -236,13 +237,14 @@ fn has_whisper_files(dir: &Path) -> bool {
                 continue;
             }
             let lower = s.to_ascii_lowercase();
-            if lower.contains("small.en-decoder") || lower.contains("whisper") {
-                return true;
+            let is_weight = is_weight_file_name(&lower);
+            if is_weight && (lower.contains("small.en-decoder") || lower.contains("whisper")) {
+                has_whisper_weight = true;
             }
-            if lower.contains("encoder") && is_weight_file_name(&lower) {
+            if lower.contains("encoder") && is_weight {
                 has_enc = true;
             }
-            if lower.contains("decoder") && is_weight_file_name(&lower) {
+            if lower.contains("decoder") && is_weight {
                 has_dec = true;
                 if lower.contains("-decoder") {
                     has_prefixed_dec = true;
@@ -250,8 +252,8 @@ fn has_whisper_files(dir: &Path) -> bool {
             }
         }
     }
-    // Whisper packs either carry "-decoder" (e.g. tiny-decoder.int8.onnx) or sit in a whisper* folder.
-    has_enc && has_dec && (has_prefixed_dec || dir_name.contains("whisper"))
+    // Whisper packs carry actual weight files plus "-decoder", "whisper" weight names, or sit in a whisper* folder.
+    has_whisper_weight || (has_enc && has_dec && (has_prefixed_dec || dir_name.contains("whisper")))
 }
 
 fn has_sense_voice_files(dir: &Path) -> bool {
@@ -259,11 +261,12 @@ fn has_sense_voice_files(dir: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if dir_name.contains("sense-voice") || dir_name.contains("sensevoice") || dir_name.contains("sense_voice") {
-        return true;
-    }
+    let mut has_sense_marker = dir_name.contains("sense-voice")
+        || dir_name.contains("sensevoice")
+        || dir_name.contains("sense_voice");
     let mut has_bpe_model = false;
     let mut has_model_weight = false;
+    let mut has_any_weight = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -271,17 +274,20 @@ fn has_sense_voice_files(dir: &Path) -> bool {
                 continue;
             }
             if lower.contains("sensevoice") || lower.contains("sense-voice") || lower.contains("sense_voice") {
-                return true;
+                has_sense_marker = true;
             }
             if lower == "bpe.model" || lower.ends_with(".bpe.model") || lower.ends_with("-bpe.model") {
                 has_bpe_model = true;
             }
-            if lower.starts_with("model") && is_weight_file_name(&lower) {
-                has_model_weight = true;
+            if is_weight_file_name(&lower) {
+                has_any_weight = true;
+                if lower.starts_with("model") {
+                    has_model_weight = true;
+                }
             }
         }
     }
-    has_bpe_model && has_model_weight
+    (has_model_weight && has_bpe_model) || (has_any_weight && has_sense_marker)
 }
 
 /// Online Zipformer and offline TDT transducers accept `create_stream_with_hotwords`.

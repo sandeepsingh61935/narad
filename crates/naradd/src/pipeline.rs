@@ -4016,7 +4016,10 @@ impl SilenceWatch {
             {
                 self.grace_used = true;
             }
-            if self.grace_used && elapsed < limit + grace {
+            if self.grace_used
+                && crate::cleanup::ends_with_incomplete_clause_boundary(latest_partial)
+                && elapsed < limit + grace
+            {
                 return false;
             }
         }
@@ -5227,6 +5230,44 @@ mod tests {
             rate,
             false,
             "send it to, Bob.",
+        ));
+
+        // Partial completes into a finished clause mid-grace (no new speech needed) -> stops immediately.
+        let mut completed_mid_grace = SilenceWatch::with_grace(
+            configured_timeout(2),
+            t0,
+            Some(INCOMPLETE_CLAUSE_SILENCE_GRACE),
+        );
+        assert!(!completed_mid_grace.observe_with_partial(
+            t0 + Duration::from_secs(2),
+            &quiet,
+            rate,
+            false,
+            "I left early because",
+        ));
+        assert!(completed_mid_grace.observe_with_partial(
+            t0 + Duration::from_millis(2_400),
+            &quiet,
+            rate,
+            false,
+            "I left early because it rained.",
+        ));
+
+        // Continuous mode (grace_limit = None) keeps 30s safety cutoff unaffected by incomplete clauses.
+        let mut continuous = SilenceWatch::with_grace(configured_timeout(30), t0, None);
+        assert!(!continuous.observe_with_partial(
+            t0 + Duration::from_secs(29),
+            &quiet,
+            rate,
+            false,
+            "paused on and",
+        ));
+        assert!(continuous.observe_with_partial(
+            t0 + Duration::from_secs(30),
+            &quiet,
+            rate,
+            false,
+            "paused on and",
         ));
     }
 

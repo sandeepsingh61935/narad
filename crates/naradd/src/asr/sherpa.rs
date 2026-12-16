@@ -17,7 +17,7 @@ use super::bias::ContextBiasingTrie;
 use super::models::{
     detect_architecture, detect_pack_format, find_file_with_filter, find_weight_artifact,
     inference_threads, is_nemo_transducer, resolve_model_dir, validate_model_file,
-    AsrArchitecture,
+    weight_format_from_path, AsrArchitecture,
 };
 use super::prosody::{
     format_streaming_punctuation_with_prosody, ProsodicEvent, ProsodicPunctuationAction,
@@ -40,16 +40,7 @@ pub struct SherpaOfflineBackend {
 pub type AsrEngine = SherpaOfflineBackend;
 
 fn format_from_artifact(path: &Path) -> ModelFormat {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("ort"))
-        .unwrap_or(false)
-    {
-        ModelFormat::Ort
-    } else {
-        ModelFormat::Onnx
-    }
+    weight_format_from_path(path).unwrap_or(ModelFormat::Onnx)
 }
 
 fn reject_unsupported_sherpa_format(format: Option<ModelFormat>, model_id: &str) -> Result<()> {

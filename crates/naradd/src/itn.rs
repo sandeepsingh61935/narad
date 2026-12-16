@@ -64,6 +64,39 @@ pub fn is_literal_number_start(raw_token: &str) -> bool {
     is_numeric_word_or_hyphen(&tok.lower)
 }
 
+/// True when `raw_token` is a spoken month name (`"january"`..`"december"`).
+pub fn is_month_word(raw_token: &str) -> bool {
+    let tok = Token::parse(raw_token);
+    month_title(&tok.lower).is_some()
+}
+
+/// True when `tokens[idx..]` begins an escapable spoken numeric or month-ordinal phrase.
+pub fn is_literal_number_phrase_start(tokens: &[&str], idx: usize) -> bool {
+    let Some(&first) = tokens.get(idx) else {
+        return false;
+    };
+    if is_literal_number_start(first) {
+        return true;
+    }
+    if is_month_word(first) {
+        let next = tokens.get(idx + 1).map(|&s| Token::parse(s));
+        if let Some(ref n) = next {
+            if n.lower == "the" {
+                return tokens
+                    .get(idx + 2)
+                    .is_some_and(|&s| {
+                        let t = Token::parse(s);
+                        parse_ordinal_word(&t.lower).is_some()
+                            || parse_hyphenated_ordinal(&t.lower).is_some()
+                    });
+            }
+            return parse_ordinal_word(&n.lower).is_some()
+                || parse_hyphenated_ordinal(&n.lower).is_some();
+        }
+    }
+    false
+}
+
 /// True when `raw_token` may legally continue an escaped spoken numeric phrase.
 pub fn is_literal_number_continuation(raw_token: &str) -> bool {
     let tok = Token::parse(raw_token);
@@ -118,6 +151,13 @@ pub fn normalize_words(words: &[&str]) -> Vec<String> {
 }
 
 fn try_match_at(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
+    if i > 0
+        && tokens[i].leading.is_empty()
+        && !tokens[i - 1].has_trailing_punct()
+        && matches!(tokens[i - 1].lower.as_str(), "zero" | "oh")
+    {
+        return None;
+    }
     try_match_currency(tokens, i)
         .or_else(|| try_match_percent(tokens, i))
         .or_else(|| try_match_time(tokens, i))
@@ -144,16 +184,11 @@ fn wrap_meridiem_span(
     let last = &tokens[i + consumed - 1];
     let mut suffix = last.trailing.to_string();
     if last.is_dotted_meridiem && !suffix.starts_with('.') {
-        let end_of_sentence = match tokens.get(i + consumed) {
-            None => true,
-            Some(next) => next
-                .core
-                .chars()
-                .next()
-                .map(|c| c.is_uppercase())
-                .unwrap_or(false),
-        };
-        if end_of_sentence {
+        let next_starts_sentence = tokens
+            .get(i + consumed)
+            .and_then(|next| next.core.chars().next())
+            .is_some_and(char::is_uppercase);
+        if next_starts_sentence {
             suffix.insert(0, '.');
         }
     }
@@ -161,11 +196,11 @@ fn wrap_meridiem_span(
 }
 
 fn try_match_currency(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
-    let (num_len, dollars_val, formatted_dollars) =
-        if let Some((len, txt, _)) = parse_decimal_components(tokens, i) {
+    let (num_len, integer_val, formatted_amount) =
+        if let Some((len, txt)) = parse_decimal_components(tokens, i) {
             (len, None, txt)
         } else {
-            let (len, val, _) = parse_cardinal(tokens, i, false)?;
+            let (len, val, _) = parse_cardinal(tokens, i)?;
             (len, Some(val), val.to_string())
         };
 
@@ -174,6 +209,13 @@ fn try_match_currency(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)>
     if unit_idx > i && tokens[unit_idx - 1].has_trailing_punct() {
         return None;
     }
+
+    if matches!(unit.lower.as_str(), "cent" | "cents") {
+        let cents = integer_val?;
+        let total_len = num_len + 1;
+        return Some((total_len, wrap_span(tokens, i, total_len, format!("{cents}¢"))));
+    }
+
     let symbol = match unit.lower.as_str() {
         "dollar" | "dollars" => "$",
         "euro" | "euros" => "€",
@@ -182,10 +224,10 @@ fn try_match_currency(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)>
     };
 
     let mut total_len = num_len + 1;
-    let mut out = format!("{symbol}{formatted_dollars}");
+    let mut out = format!("{symbol}{formatted_amount}");
 
     // Optional `"and <cents> cent(s)"` tail when major amount was an integer.
-    if let Some(major) = dollars_val {
+    if let Some(major) = integer_val {
         if !unit.has_trailing_punct() {
             let mut cents_start = unit_idx + 1;
             if tokens
@@ -194,7 +236,7 @@ fn try_match_currency(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)>
             {
                 cents_start += 1;
             }
-            if let Some((c_len, cents, _)) = parse_cardinal(tokens, cents_start, false) {
+            if let Some((c_len, cents, _)) = parse_cardinal(tokens, cents_start) {
                 let c_unit_idx = cents_start + c_len;
                 if cents < 100
                     && !tokens[c_unit_idx - 1].has_trailing_punct()
@@ -213,10 +255,10 @@ fn try_match_currency(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)>
 }
 
 fn try_match_percent(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
-    let (num_len, formatted) = if let Some((len, txt, _)) = parse_decimal_components(tokens, i) {
+    let (num_len, formatted) = if let Some((len, txt)) = parse_decimal_components(tokens, i) {
         (len, txt)
     } else {
-        let (len, val, _) = parse_cardinal(tokens, i, false)?;
+        let (len, val, _) = parse_cardinal(tokens, i)?;
         (len, val.to_string())
     };
     let pct_idx = i + num_len;
@@ -232,12 +274,12 @@ fn try_match_percent(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> 
 }
 
 fn try_match_decimal(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
-    let (len, txt, _) = parse_decimal_components(tokens, i)?;
+    let (len, txt) = parse_decimal_components(tokens, i)?;
     Some((len, wrap_span(tokens, i, len, txt)))
 }
 
-fn parse_decimal_components(tokens: &[Token<'_>], i: usize) -> Option<(usize, String, u64)> {
-    let (int_len, int_val, _) = parse_cardinal(tokens, i, false)?;
+fn parse_decimal_components(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
+    let (int_len, int_val, _) = parse_cardinal(tokens, i)?;
     let pt_idx = i + int_len;
     if tokens[pt_idx - 1].has_trailing_punct() {
         return None;
@@ -267,22 +309,22 @@ fn parse_decimal_components(tokens: &[Token<'_>], i: usize) -> Option<(usize, St
         }
     }
     if !frac.is_empty() {
-        return Some((j - i, format!("{int_val}.{frac}"), int_val));
+        return Some((j - i, format!("{int_val}.{frac}")));
     }
 
-    let (frac_len, frac_val, _) = parse_cardinal(tokens, frac_start, false)?;
+    let (frac_len, frac_val, _) = parse_cardinal(tokens, frac_start)?;
     if frac_val < 100 {
         let mut s = format!("{int_val}.{frac_val}");
         if frac_len == 1 && frac_val == 0 {
             s = format!("{int_val}.0");
         }
-        return Some((frac_start + frac_len - i, s, int_val));
+        return Some((frac_start + frac_len - i, s));
     }
     None
 }
 
 fn try_match_time(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
-    let (h_len, hour, _) = parse_cardinal(tokens, i, false)?;
+    let (h_len, hour, _) = parse_cardinal(tokens, i)?;
     if !(1..=12).contains(&hour) || h_len > 1 || tokens[i].has_trailing_punct() {
         return None;
     }
@@ -320,7 +362,7 @@ fn try_match_time(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
         }
 
         // Handle `<hour> <10..59> am/pm` (e.g. `"three thirty pm"`)
-        if let Some((min_len, minute, _)) = parse_cardinal(tokens, cur, false) {
+        if let Some((min_len, minute, _)) = parse_cardinal(tokens, cur) {
             if (10..=59).contains(&minute) && !tokens[cur + min_len - 1].has_trailing_punct() {
                 if let Some(mer) = tokens
                     .get(cur + min_len)
@@ -400,22 +442,80 @@ fn try_match_digit_sequence(tokens: &[Token<'_>], i: usize) -> Option<(usize, St
 }
 
 fn try_match_cardinal(tokens: &[Token<'_>], i: usize) -> Option<(usize, String)> {
-    let (len, val, token_parts) = parse_cardinal(tokens, i, false)?;
+    let (len, val, token_parts) = parse_cardinal(tokens, i)?;
     if val < 10 && token_parts < 2 {
         return None;
     }
     Some((len, wrap_span(tokens, i, len, val.to_string())))
 }
 
-/// Parses an English cardinal starting at `i` (`value`, `token_count`, `semantic_parts`).
+#[derive(Default, Clone, Copy)]
+struct CardinalAcc {
+    total: u64,
+    current: u64,
+    parts: usize,
+    last_had_scale: bool,
+    saw_solo_zero: bool,
+}
+
+impl CardinalAcc {
+    fn step(&mut self, word: &str) -> bool {
+        if self.saw_solo_zero {
+            return false;
+        }
+        if let Some(v) = parse_cardinal_atom(word) {
+            if self.parts == 0 && v == 0 {
+                self.parts = 1;
+                self.saw_solo_zero = true;
+                self.last_had_scale = false;
+                return true;
+            }
+            if v == 0 {
+                return false;
+            }
+            // Prevent merging unrelated adjacent numbers like `"four zero four"` or `"ten twenty"`.
+            if (v < 10 && self.current > 0 && !self.current.is_multiple_of(10))
+                || (v >= 10 && !self.current.is_multiple_of(100))
+            {
+                return false;
+            }
+            self.current += v;
+            self.parts += 1;
+            self.last_had_scale = false;
+            true
+        } else if word == "hundred" {
+            if self.current == 0 || self.current >= 100 {
+                return false;
+            }
+            self.current *= 100;
+            self.parts += 1;
+            self.last_had_scale = true;
+            true
+        } else if let Some(scale) = parse_large_scale(word) {
+            if self.current == 0 {
+                return false;
+            }
+            self.total += self.current * scale;
+            self.current = 0;
+            self.parts += 1;
+            self.last_had_scale = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(self) -> u64 {
+        self.total + self.current
+    }
+}
+
+/// Parses an English cardinal starting at `i` (`token_count`, `value`, `semantic_parts`).
 /// Supports hyphenated words (`"twenty-five"`) cleanly.
-fn parse_cardinal(tokens: &[Token<'_>], i: usize, _allow_oh: bool) -> Option<(usize, u64, usize)> {
-    let mut total = 0u64;
-    let mut current = 0u64;
+fn parse_cardinal(tokens: &[Token<'_>], i: usize) -> Option<(usize, u64, usize)> {
+    let mut acc = CardinalAcc::default();
     let mut consumed = 0usize;
-    let mut parts = 0usize;
     let mut idx = i;
-    let mut last_had_scale = false;
 
     while idx < tokens.len() {
         let tok = &tokens[idx];
@@ -425,13 +525,13 @@ fn parse_cardinal(tokens: &[Token<'_>], i: usize, _allow_oh: bool) -> Option<(us
 
         // Optional internal `"and"` only immediately after `"hundred"`/`"thousand"`/`"million"`.
         if idx > i && tok.lower == "and" {
-            if last_had_scale
+            if acc.last_had_scale
                 && !tok.has_trailing_punct()
                 && tokens.get(idx + 1).is_some_and(|n| is_cardinal_atom(&n.lower))
             {
                 idx += 1;
                 consumed += 1;
-                last_had_scale = false;
+                acc.last_had_scale = false;
                 continue;
             }
             break;
@@ -448,44 +548,10 @@ fn parse_cardinal(tokens: &[Token<'_>], i: usize, _allow_oh: bool) -> Option<(us
             vec![tok.lower.as_str()]
         };
 
+        let mut local = acc;
         let mut token_accepted = true;
-        let mut local_total = total;
-        let mut local_cur = current;
-        let mut local_parts = parts;
-        let mut local_scale = last_had_scale;
-
         for word in subwords {
-            if let Some(v) = parse_sub100_atom(word, local_cur, idx == i && local_parts == 0) {
-                // Prevent merging unrelated adjacent numbers like `"four zero four"` or `"ten twenty"`
-                if v < 10 && local_cur > 0 && local_cur % 10 != 0 {
-                    token_accepted = false;
-                    break;
-                }
-                if v >= 10 && local_cur % 100 != 0 {
-                    token_accepted = false;
-                    break;
-                }
-                local_cur += v;
-                local_parts += 1;
-                local_scale = false;
-            } else if word == "hundred" {
-                if local_cur == 0 || local_cur >= 100 {
-                    token_accepted = false;
-                    break;
-                }
-                local_cur *= 100;
-                local_parts += 1;
-                local_scale = true;
-            } else if let Some(scale) = parse_large_scale(word) {
-                if local_cur == 0 {
-                    token_accepted = false;
-                    break;
-                }
-                local_total += local_cur * scale;
-                local_cur = 0;
-                local_parts += 1;
-                local_scale = true;
-            } else {
+            if !local.step(word) {
                 token_accepted = false;
                 break;
             }
@@ -495,10 +561,7 @@ fn parse_cardinal(tokens: &[Token<'_>], i: usize, _allow_oh: bool) -> Option<(us
             break;
         }
 
-        total = local_total;
-        current = local_cur;
-        parts = local_parts;
-        last_had_scale = local_scale;
+        acc = local;
         consumed += 1;
         idx += 1;
 
@@ -510,8 +573,20 @@ fn parse_cardinal(tokens: &[Token<'_>], i: usize, _allow_oh: bool) -> Option<(us
     if consumed == 0 {
         None
     } else {
-        Some((consumed, total + current, parts))
+        Some((consumed, acc.value(), acc.parts))
     }
+}
+
+fn parse_hyphenated_ordinal(lower: &str) -> Option<u64> {
+    let parts: Vec<&str> = lower.split('-').collect();
+    if parts.len() == 2 {
+        if let (Some(tens), Some(ord)) = (parse_tens(parts[0]), parse_small_ordinal(parts[1])) {
+            if ord < 10 {
+                return Some(tens + ord);
+            }
+        }
+    }
+    None
 }
 
 fn parse_ordinal(tokens: &[Token<'_>], i: usize) -> Option<(usize, u64)> {
@@ -522,25 +597,14 @@ fn parse_ordinal(tokens: &[Token<'_>], i: usize) -> Option<(usize, u64)> {
 
     // Case 1: Single token hyphenated ordinal (`"twenty-first"`) or standalone (`"twentieth"`).
     let first = &tokens[i];
-    if first.lower.contains('-') {
-        let parts: Vec<&str> = first.lower.split('-').collect();
-        if parts.len() == 2 {
-            if let (Some(tens), Some(ord)) = (parse_tens(parts[0]), parse_small_ordinal(parts[1])) {
-                if ord < 10 {
-                    return Some((1, tens + ord));
-                }
-            }
-        }
-    }
-    if let Some(val) = parse_ordinal_word(&first.lower) {
+    if let Some(val) = parse_hyphenated_ordinal(&first.lower).or_else(|| parse_ordinal_word(&first.lower)) {
         return Some((1, val));
     }
 
-    // Case 2: Compound `<cardinal prefix>` followed by `<ordinal tail>` (e.g. `"twenty"` `"first"` or `"two"` `"hundredth"`).
+    // Case 2: Compound `<cardinal prefix>` followed by `<ordinal tail>` (e.g. `"twenty"` `"first"`,
+    // `"two"` `"hundredth"`, or `"one hundred and twenty-first"`).
     let mut j = i;
-    let mut total = 0u64;
-    let mut current = 0u64;
-    let mut last_had_scale = false;
+    let mut acc = CardinalAcc::default();
 
     while j < tokens.len() {
         let tok = &tokens[j];
@@ -548,51 +612,39 @@ fn parse_ordinal(tokens: &[Token<'_>], i: usize) -> Option<(usize, u64)> {
             break;
         }
 
-        if let Some(ord) = parse_ordinal_word(&tok.lower) {
-            if j > i {
-                if tok.lower == "hundredth" && current > 0 && current < 100 {
-                    return Some(((j - i) + 1, total + current * 100));
+        if j > i {
+            if let Some(ord) = parse_ordinal_word(&tok.lower) {
+                if tok.lower == "hundredth" && acc.current > 0 && acc.current < 100 {
+                    return Some(((j - i) + 1, acc.total + acc.current * 100));
                 }
                 if let Some(scale) = parse_large_scale_ordinal(&tok.lower) {
-                    if current > 0 {
-                        return Some(((j - i) + 1, total + current * scale));
+                    if acc.current > 0 {
+                        return Some(((j - i) + 1, acc.total + acc.current * scale));
                     }
                 }
-                if (ord < 10 && current >= 20 && current % 10 == 0)
-                    || (ord < 100 && current > 0 && current % 100 == 0)
+                if (ord < 10 && acc.current >= 20 && acc.current % 10 == 0)
+                    || (ord < 100 && acc.current > 0 && acc.current % 100 == 0)
+                    || (ord < 100 && acc.total > 0 && acc.current == 0)
                 {
-                    return Some(((j - i) + 1, total + current + ord));
+                    return Some(((j - i) + 1, acc.value() + ord));
                 }
+                break;
             }
-            break;
+            if let Some(ord) = parse_hyphenated_ordinal(&tok.lower) {
+                if acc.current == 0 && acc.total > 0 || (acc.current > 0 && acc.current % 100 == 0) {
+                    return Some(((j - i) + 1, acc.value() + ord));
+                }
+                break;
+            }
         }
 
-        if j > i && tok.lower == "and" && last_had_scale && !tok.has_trailing_punct() {
+        if j > i && tok.lower == "and" && acc.last_had_scale && !tok.has_trailing_punct() {
             j += 1;
-            last_had_scale = false;
+            acc.last_had_scale = false;
             continue;
         }
 
-        if let Some(v) = parse_cardinal_atom(&tok.lower) {
-            if v < 10 && current > 0 && current % 10 != 0 {
-                break;
-            }
-            if v >= 10 && current % 100 != 0 {
-                break;
-            }
-            current += v;
-            last_had_scale = false;
-        } else if tok.lower == "hundred" && current > 0 && current < 100 {
-            current *= 100;
-            last_had_scale = true;
-        } else if let Some(scale) = parse_large_scale(&tok.lower) {
-            if current == 0 {
-                break;
-            }
-            total += current * scale;
-            current = 0;
-            last_had_scale = true;
-        } else {
+        if !acc.step(&tok.lower) {
             break;
         }
 
@@ -627,14 +679,6 @@ fn is_cardinal_atom(w: &str) -> bool {
 
 fn parse_cardinal_atom(w: &str) -> Option<u64> {
     parse_unit(w).or_else(|| parse_teens(w)).or_else(|| parse_tens(w))
-}
-
-fn parse_sub100_atom(w: &str, current: u64, is_first_atom: bool) -> Option<u64> {
-    let v = parse_cardinal_atom(w)?;
-    if v == 0 && !is_first_atom && current > 0 {
-        return None;
-    }
-    Some(v)
 }
 
 fn parse_digit_or_oh(w: &str) -> Option<u64> {
@@ -808,6 +852,7 @@ mod tests {
         assert_eq!(normalize_text("that one is mine"), "that one is mine");
         assert_eq!(normalize_text("two days ago"), "two days ago");
         assert_eq!(normalize_text("wait a second please"), "wait a second please");
+        assert_eq!(normalize_text("zero five"), "zero five");
     }
 
     #[test]
@@ -821,6 +866,9 @@ mod tests {
             normalize_text("twenty dollars and five cents"),
             "$20.05"
         );
+        assert_eq!(normalize_text("five cents"), "5¢");
+        assert_eq!(normalize_text("twenty five cents."), "25¢.");
+        assert_eq!(normalize_text("zero five dollars"), "zero five dollars");
         assert_eq!(normalize_text("twelve euros,"), "€12,");
         assert_eq!(normalize_text("five percent"), "5%");
         assert_eq!(normalize_text("twelve point five percent"), "12.5%");
@@ -831,15 +879,21 @@ mod tests {
 
     #[test]
     fn normalizes_times_ordinals_and_digit_sequences() {
-        assert_eq!(normalize_text("three thirty p.m."), "3:30 PM.");
+        assert_eq!(normalize_text("five p.m."), "5 PM");
+        assert_eq!(normalize_text("three thirty p.m."), "3:30 PM");
         assert_eq!(
             normalize_text("meet at three thirty p.m. today"),
             "meet at 3:30 PM today"
+        );
+        assert_eq!(
+            normalize_text("meet at three thirty p.m. Tomorrow"),
+            "meet at 3:30 PM. Tomorrow"
         );
         assert_eq!(normalize_text("nine oh five am"), "9:05 AM");
         assert_eq!(normalize_text("five o'clock pm"), "5:00 PM");
         assert_eq!(normalize_text("twenty first century"), "21st century");
         assert_eq!(normalize_text("twenty-first"), "21st");
+        assert_eq!(normalize_text("one hundred and twenty-first"), "121st");
         assert_eq!(normalize_text("march third"), "March 3rd");
         assert_eq!(normalize_text("may the first,"), "May 1st,");
         assert_eq!(normalize_text("error four zero four"), "error 404");

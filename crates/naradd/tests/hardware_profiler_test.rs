@@ -313,4 +313,27 @@ fn test_model_detection_ort_and_nnef_packs() {
     assert_eq!(nnef_pack.architecture(), ModelArchitecture::Ctc);
     assert!(nnef_pack.manifest_content().contains("runtime = \"tract\""));
     assert!(nnef_pack.manifest_content().contains("parakeet.nnef.tgz"));
+
+    // 3. Unpacked .nnef directory + .part file ignored from manifest files
+    let unpacked_dir = dir.path().join("parakeet-ctc-unpacked-nnef");
+    fs::create_dir_all(unpacked_dir.join("model.nnef")).expect("create .nnef dir");
+    File::create(unpacked_dir.join("model.nnef").join("graph.nnef")).expect("graph");
+    File::create(unpacked_dir.join("tokens.txt")).expect("tokens");
+    File::create(unpacked_dir.join("downloading.onnx.part")).expect("part");
+
+    let unpacked_pack = inspect_model_directory(&unpacked_dir).expect("inspect unpacked .nnef dir");
+    assert_eq!(unpacked_pack.architecture(), ModelArchitecture::Ctc);
+    assert!(unpacked_pack.manifest_content().contains("runtime = \"tract\""));
+    assert!(!unpacked_pack.manifest_content().contains(".part"));
+
+    // 4. Unified .ort-first precedence when both .ort and .onnx exist
+    let dual_dir = dir.path().join("dual-ctc");
+    fs::create_dir_all(&dual_dir).expect("create dual dir");
+    File::create(dual_dir.join("model.int8.onnx")).expect("onnx");
+    File::create(dual_dir.join("model.int8.ort")).expect("ort");
+    File::create(dual_dir.join("tokens.txt")).expect("tokens");
+
+    let dual_pack = inspect_model_directory(&dual_dir).expect("inspect dual dir");
+    assert_eq!(dual_pack.architecture(), ModelArchitecture::Ctc);
+    assert!(dual_pack.manifest_content().contains("runtime = \"onnxruntime\""));
 }

@@ -81,6 +81,54 @@ pub(crate) fn weight_extension_format(name: &str) -> Option<ModelFormat> {
     }
 }
 
+/// Resolve weight container format from a single file path or unpacked NNEF directory.
+pub(crate) fn weight_format_from_path(path: &Path) -> Option<ModelFormat> {
+    if is_nnef_dir(path) {
+        return Some(ModelFormat::Nnef);
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(weight_extension_format)
+}
+
+/// True when `path` is an unpacked Tract NNEF directory (`*.nnef/` or contains `graph.nnef`).
+pub(crate) fn is_nnef_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let dir_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if dir_name.starts_with('.') || dir_name.ends_with(".part") {
+        return false;
+    }
+    dir_name.to_ascii_lowercase().ends_with(".nnef") || path.join("graph.nnef").is_file()
+}
+
+/// Sum weight/tensor byte size inside an unpacked NNEF directory, returning `None` if `.part`
+/// exists, `graph.nnef` is empty, or reading fails.
+pub(crate) fn nnef_dir_valid_bytes(dir: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") {
+            return None;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let len = entry.metadata().ok()?.len();
+        if name.eq_ignore_ascii_case("graph.nnef") && len == 0 {
+            return None;
+        }
+        total_bytes = total_bytes.saturating_add(len);
+    }
+    Some(total_bytes)
+}
+
 /// Detect primary weight container format inside `dir` (`.ort` preferred over `.onnx`, then `.nnef`).
 pub fn detect_pack_format(dir: &Path) -> Option<ModelFormat> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -101,7 +149,7 @@ pub fn detect_pack_format(dir: &Path) -> Option<ModelFormat> {
                 Some(ModelFormat::Nnef) => has_nnef = true,
                 None => {}
             }
-        } else if path.is_dir() && (name.ends_with(".nnef") || path.join("graph.nnef").is_file()) {
+        } else if is_nnef_dir(&path) {
             has_nnef = true;
         }
     }
@@ -116,9 +164,10 @@ pub fn detect_pack_format(dir: &Path) -> Option<ModelFormat> {
     }
 }
 
-pub fn detect_architecture(dir: &Path) -> AsrArchitecture {
+/// Classify ASR architecture when known markers are present, or `None` for unrecognized folders.
+pub(crate) fn classify_architecture(dir: &Path) -> Option<AsrArchitecture> {
     if has_joiner_files(dir) {
-        AsrArchitecture::Transducer
+        Some(AsrArchitecture::Transducer)
     } else if find_weight_artifact(
         dir,
         &[
@@ -133,14 +182,28 @@ pub fn detect_architecture(dir: &Path) -> AsrArchitecture {
     )
     .is_ok()
     {
-        AsrArchitecture::Moonshine
+        Some(AsrArchitecture::Moonshine)
     } else if has_whisper_files(dir) {
-        AsrArchitecture::Whisper
+        Some(AsrArchitecture::Whisper)
     } else if has_sense_voice_files(dir) {
-        AsrArchitecture::SenseVoice
+        Some(AsrArchitecture::SenseVoice)
+    } else if has_ctc_files(dir) {
+        Some(AsrArchitecture::Ctc)
     } else {
-        AsrArchitecture::Ctc
+        None
     }
+}
+
+pub fn detect_architecture(dir: &Path) -> AsrArchitecture {
+    classify_architecture(dir).unwrap_or(AsrArchitecture::Ctc)
+}
+
+fn has_ctc_files(dir: &Path) -> bool {
+    let has_tokens =
+        find_file_with_filter(dir, &["tokens.txt"], |s| s.ends_with("tokens.txt")).is_ok();
+    let has_weight = has_weight_artifact(dir, &["model.int8", "model", "graph"], "")
+        || matches!(detect_pack_format(dir), Some(ModelFormat::Nnef));
+    has_tokens && has_weight
 }
 
 fn has_joiner_files(dir: &Path) -> bool {
@@ -199,15 +262,26 @@ fn has_sense_voice_files(dir: &Path) -> bool {
     if dir_name.contains("sense-voice") || dir_name.contains("sensevoice") || dir_name.contains("sense_voice") {
         return true;
     }
+    let mut has_bpe_model = false;
+    let mut has_model_weight = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".part") {
+                continue;
+            }
             if lower.contains("sensevoice") || lower.contains("sense-voice") || lower.contains("sense_voice") {
                 return true;
             }
+            if lower == "bpe.model" || lower.ends_with(".bpe.model") || lower.ends_with("-bpe.model") {
+                has_bpe_model = true;
+            }
+            if lower.starts_with("model") && is_weight_file_name(&lower) {
+                has_model_weight = true;
+            }
         }
     }
-    false
+    has_bpe_model && has_model_weight
 }
 
 /// Online Zipformer and offline TDT transducers accept `create_stream_with_hotwords`.
@@ -678,21 +752,21 @@ pub fn pack_weights_valid(dir: &Path) -> bool {
         if name.ends_with(".part") {
             return false;
         }
-        if p.is_dir() && (name.ends_with(".nnef") || p.join("graph.nnef").is_file()) {
-            has_valid_weight = true;
-            continue;
+        if is_nnef_dir(&p) {
+            match nnef_dir_valid_bytes(&p) {
+                Some(bytes) if bytes >= 4096 => {
+                    has_valid_weight = true;
+                    continue;
+                }
+                _ => return false,
+            }
         }
         if !p.is_file() {
             continue;
         }
         if is_weight_file_name(&name) {
-            let min_bytes = if name.to_ascii_lowercase().ends_with(".nnef") {
-                1
-            } else {
-                4096
-            };
             match entry.metadata() {
-                Ok(m) if m.len() >= min_bytes => has_valid_weight = true,
+                Ok(m) if m.len() >= 4096 => has_valid_weight = true,
                 _ => return false,
             }
         }
@@ -1038,13 +1112,30 @@ mod tests {
         assert!(pack_looks_complete(&nnef_dir));
         assert!(pack_weights_valid(&nnef_dir));
 
-        // Stub .nnef.tgz (< 4096 bytes) fails validation
+        // Stub .nnef.tgz and stub .nnef (< 4096 bytes) fail validation
         let stub_nnef = dir.path().join("stub-nnef");
         std::fs::create_dir_all(&stub_nnef).unwrap();
         std::fs::write(stub_nnef.join("model.nnef.tgz"), b"tiny-stub").unwrap();
         std::fs::write(stub_nnef.join("tokens.txt"), b"<blk> 0\n").unwrap();
         assert!(!pack_weights_valid(&stub_nnef));
         assert!(validate_model_file(&stub_nnef.join("model.nnef.tgz")).is_err());
+
+        let stub_flat_nnef = dir.path().join("stub-flat-nnef");
+        std::fs::create_dir_all(&stub_flat_nnef).unwrap();
+        std::fs::write(stub_flat_nnef.join("model.nnef"), b"tiny").unwrap();
+        std::fs::write(stub_flat_nnef.join("tokens.txt"), b"<blk> 0\n").unwrap();
+        assert!(!pack_weights_valid(&stub_flat_nnef));
+
+        // Unpacked .nnef directory: valid only when graph.nnef and >= 4096 tensor bytes exist
+        let unpacked_nnef = dir.path().join("unpacked-nnef");
+        let graph_dir = unpacked_nnef.join("model.nnef");
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        std::fs::write(graph_dir.join("graph.nnef"), b"version 1.0;\n").unwrap();
+        std::fs::write(unpacked_nnef.join("tokens.txt"), b"<blk> 0\n").unwrap();
+        assert!(!pack_weights_valid(&unpacked_nnef));
+        std::fs::write(graph_dir.join("weights.dat"), vec![7u8; 8192]).unwrap();
+        assert_eq!(detect_pack_format(&unpacked_nnef), Some(ModelFormat::Nnef));
+        assert!(pack_weights_valid(&unpacked_nnef));
 
         // Dangling .part file invalidates pack
         std::fs::write(nnef_dir.join("parakeet.nnef.tgz.part"), b"partial").unwrap();

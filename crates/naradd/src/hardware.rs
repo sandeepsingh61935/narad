@@ -469,15 +469,20 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DetectedModelPack, Hardware
     for entry in entries {
         let entry = entry.map_err(HardwareError::Io)?;
         let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".part") {
+            continue;
+        }
         if path.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if !name.starts_with('.') {
-                    file_names.push(name.to_string());
-                    if let Ok(metadata) = entry.metadata() {
-                        total_bytes += metadata.len();
-                    }
-                }
+            file_names.push(name.to_string());
+            if let Ok(metadata) = entry.metadata() {
+                total_bytes += metadata.len();
             }
+        } else if crate::asr::models::is_nnef_dir(&path) {
+            file_names.push(name.to_string());
+            total_bytes += crate::asr::models::nnef_dir_valid_bytes(&path).unwrap_or(0);
         }
     }
 
@@ -486,83 +491,18 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DetectedModelPack, Hardware
     }
 
     file_names.sort();
-    let lowered: Vec<String> = file_names.iter().map(|f| f.to_lowercase()).collect();
-    let dir_name_lower = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
 
-    let has_bpe_model = lowered
-        .iter()
-        .any(|f| f == "bpe.model" || f.ends_with(".bpe.model") || f.ends_with("-bpe.model"));
-    let is_weight = |f: &String| crate::asr::models::is_weight_file_name(f);
-    let has_model_weight = lowered
-        .iter()
-        .any(|f| (f.starts_with("model") || f == "graph.nnef") && is_weight(f));
-    let has_tokens = lowered
-        .iter()
-        .any(|f| f == "tokens.txt" || f.ends_with("tokens.txt"));
-    let has_preprocess = lowered
-        .iter()
-        .any(|f| (f.starts_with("preprocess") || f.starts_with("preprocessor")) && is_weight(f));
-    let has_encode = lowered
-        .iter()
-        .any(|f| (f.starts_with("encode") || f.starts_with("encoder")) && is_weight(f));
-    let has_moonshine_v2 = lowered
-        .iter()
-        .any(|f| f.starts_with("encoder_model") && is_weight(f))
-        && lowered
-            .iter()
-            .any(|f| f.starts_with("decoder_model_merged") && is_weight(f));
-    let has_encoder_prefix = lowered
-        .iter()
-        .any(|f| f.starts_with("encoder") && is_weight(f));
-    let has_decoder = lowered
-        .iter()
-        .any(|f| f.contains("decoder") && is_weight(f));
-    let has_decoder_prefix = lowered
-        .iter()
-        .any(|f| f.starts_with("decoder") && is_weight(f));
-    let has_joiner = lowered
-        .iter()
-        .any(|f| f.contains("joiner") && is_weight(f));
-    let has_nnef_weight = lowered
-        .iter()
-        .any(|f| f.ends_with(".nnef.tgz") || f.ends_with(".nnef"));
-    let has_whisper_keyword = lowered.iter().any(|f| f.contains("whisper")) || dir_name_lower.contains("whisper");
-    let has_sense_keyword = lowered.iter().any(|f| f.contains("sense"))
-        || dir_name_lower.contains("sense-voice")
-        || dir_name_lower.contains("sensevoice")
-        || dir_name_lower.contains("sense_voice");
-
-    let arch = if (has_bpe_model || (has_sense_keyword && has_tokens)) && has_model_weight {
-        // Pattern 5: model.{onnx,ort,nnef*} + bpe.model (or sense-voice tokens.txt) -> SenseVoice
-        ModelArchitecture::SenseVoice
-    } else if (has_preprocess && has_encode) || has_moonshine_v2 {
-        // Pattern 3: preprocess* + encode* (or Moonshine v2 encoder_model + decoder_model_merged) -> Moonshine
-        ModelArchitecture::Moonshine
-    } else if has_joiner || (has_encoder_prefix && (has_decoder_prefix || has_joiner || (has_decoder && !has_whisper_keyword))) {
-        // Pattern 1: encoder* + decoder* / joiner* -> Streaming Transducer / Zipformer
-        ModelArchitecture::Transducer
-    } else if has_decoder && has_tokens {
-        // Pattern 4: *decoder* + *tokens.txt -> Whisper
-        ModelArchitecture::Whisper
-    } else if (has_model_weight || has_nnef_weight) && has_tokens {
-        // Pattern 2: model* (or *.nnef.tgz / graph.nnef) + tokens.txt -> CTC
-        ModelArchitecture::Ctc
-    } else {
-        return Err(HardwareError::UnknownArchitecture(dir.to_path_buf()));
+    let arch = match crate::asr::models::classify_architecture(dir) {
+        Some(crate::asr::AsrArchitecture::Transducer) => ModelArchitecture::Transducer,
+        Some(crate::asr::AsrArchitecture::Moonshine) => ModelArchitecture::Moonshine,
+        Some(crate::asr::AsrArchitecture::Whisper) => ModelArchitecture::Whisper,
+        Some(crate::asr::AsrArchitecture::SenseVoice) => ModelArchitecture::SenseVoice,
+        Some(crate::asr::AsrArchitecture::Ctc) => ModelArchitecture::Ctc,
+        None => return Err(HardwareError::UnknownArchitecture(dir.to_path_buf())),
     };
 
-    let manifest_format = if lowered.iter().any(|f| f.ends_with(".onnx")) {
-        crate::asr::ModelFormat::Onnx
-    } else if lowered.iter().any(|f| f.ends_with(".ort")) {
-        crate::asr::ModelFormat::Ort
-    } else if has_nnef_weight {
-        crate::asr::ModelFormat::Nnef
-    } else {
-        crate::asr::ModelFormat::Onnx
-    };
+    let manifest_format =
+        crate::asr::detect_pack_format(dir).unwrap_or(crate::asr::ModelFormat::Onnx);
 
     let manifest_path = dir.join("manifest.toml");
     let (manifest_content, is_manifest_generated) = if manifest_path.is_file() {

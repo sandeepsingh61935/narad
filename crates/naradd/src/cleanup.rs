@@ -1946,6 +1946,21 @@ mod tests {
             Err(GroundingViolation::NovelWordsExceeded { .. })
         ));
     }
+
+    #[test]
+    fn ends_with_incomplete_clause_boundary_cases() {
+        assert!(!ends_with_incomplete_clause_boundary(""));
+        assert!(!ends_with_incomplete_clause_boundary("   "));
+        assert!(ends_with_incomplete_clause_boundary("meet tomorrow,"));
+        assert!(ends_with_incomplete_clause_boundary("and"));
+        assert!(ends_with_incomplete_clause_boundary("Meet me And"));
+        assert!(ends_with_incomplete_clause_boundary("Paused BECAUSE"));
+        assert!(ends_with_incomplete_clause_boundary("going to"));
+        assert!(!ends_with_incomplete_clause_boundary("meet me because."));
+        assert!(!ends_with_incomplete_clause_boundary("why?"));
+        assert!(!ends_with_incomplete_clause_boundary("stop!"));
+        assert!(!ends_with_incomplete_clause_boundary("hello world"));
+    }
 }
 
 

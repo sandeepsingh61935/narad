@@ -2048,18 +2048,6 @@ impl PipelineHandle {
         asr_guard.as_ref()?.create_session().ok()
     }
 
-    fn reset_online_stream(&self, stream: &mut dyn StreamingSession) {
-        stream.reset();
-    }
-
-    fn decode_online_stream(&self, stream: &mut dyn StreamingSession) -> Option<String> {
-        stream.decode()
-    }
-
-    fn online_stream_is_endpoint(&self, stream: &dyn StreamingSession) -> bool {
-        stream.is_endpoint()
-    }
-
     fn set_online_context_trie(&self, trie: Arc<crate::asr::ContextBiasingTrie>) {
         if let Ok(tt) = self.inner.two_tier.lock() {
             if let Some(engine) = tt.as_ref() {
@@ -2156,7 +2144,7 @@ impl PipelineHandle {
                     .stream_reset_requested
                     .swap(false, Ordering::SeqCst)
                 {
-                    handle.reset_online_stream(&mut stream);
+                    stream.reset();
                     prosody_tracker.reset();
                     if let Ok(mut ag) = handle.inner.agreement.lock() {
                         ag.reset_stream();
@@ -2205,7 +2193,7 @@ impl PipelineHandle {
                         }
                     }
                     stream.accept_waveform(audio::TARGET_SAMPLE_RATE as u32, &poll.fresh);
-                    if let Some(partial) = handle.decode_online_stream(&mut stream) {
+                    if let Some(partial) = stream.decode() {
                         if !partial.is_empty() {
                             current_hypothesis = partial.clone();
                             if partial != last_partial {
@@ -2225,7 +2213,7 @@ impl PipelineHandle {
                     if silence_dur > Duration::ZERO {
                         stream.feed_prosodic_pause(silence_dur);
                         if !current_hypothesis.is_empty() {
-                            if let Some(partial) = handle.decode_online_stream(&mut stream) {
+                            if let Some(partial) = stream.decode() {
                                 if !partial.is_empty() && partial != last_partial {
                                     current_hypothesis = partial.clone();
                                     last_partial = partial.clone();
@@ -2252,7 +2240,7 @@ impl PipelineHandle {
                 let silence_dur = prosody_tracker.silence_duration();
                 let word_count = current_hypothesis.split_whitespace().count();
                 let has_tier2 = handle.has_tier2_path();
-                let is_endpoint = handle.online_stream_is_endpoint(&stream);
+                let is_endpoint = stream.is_endpoint();
                 let pause_threshold = handle.clausal_pause_threshold();
 
                 // Soft ceiling (ADR-0009): Tier-1 text prune only when Tier-2 absent.
@@ -2317,11 +2305,7 @@ impl PipelineHandle {
                         crate::cleanup::ends_with_incomplete_clause_boundary(&current_hypothesis);
                     if has_tier2 {
                         let turn_samples = scanned.saturating_sub(handle.clause_start_sample());
-                        let turn_pause = Duration::from_millis(if incomplete_boundary {
-                            crate::vad::TURN_PAUSE_THRESHOLD_MS + 400
-                        } else {
-                            crate::vad::TURN_PAUSE_THRESHOLD_MS
-                        });
+                        let turn_pause = clausal_turn_pause_threshold(incomplete_boundary);
                         if turn_samples >= MAX_SINGLE_PASS_TURN_SAMPLES && silence_dur >= turn_pause {
                             if let Some((pcm, _start, end, has_overlap)) =
                                 handle.copy_clause_pcm_with_overlap(scanned, LEFT_OVERLAP_SAMPLES)
@@ -2365,7 +2349,7 @@ impl PipelineHandle {
                                         if let Ok(mut ag) = handle.inner.agreement.lock() {
                                             ag.mark_external_commit();
                                         }
-                                        handle.reset_online_stream(&mut stream);
+                                        stream.reset();
                                         prosody_tracker.reset();
                                         current_hypothesis.clear();
                                         last_partial.clear();
@@ -2380,7 +2364,7 @@ impl PipelineHandle {
                                             if let Ok(mut ag) = handle.inner.agreement.lock() {
                                                 ag.mark_external_commit();
                                             }
-                                            handle.reset_online_stream(&mut stream);
+                                            stream.reset();
                                             prosody_tracker.reset();
                                             current_hypothesis.clear();
                                             last_partial.clear();
@@ -2394,11 +2378,12 @@ impl PipelineHandle {
                                 }
                             }
                         }
-                    } else if if incomplete_boundary {
-                        silence_dur >= pause_threshold.max(Duration::from_millis(700))
-                    } else {
-                        is_endpoint || silence_dur >= pause_threshold
-                    } {
+                    } else if single_pass_pause_ready(
+                        incomplete_boundary,
+                        is_endpoint,
+                        silence_dur,
+                        pause_threshold,
+                    ) {
                         // Single-pass streaming commit on endpoint or pause (no offline Tier-2 wait).
                         let already_typed = !handle.live_preedit_supported()
                             && fallback_strategy == FallbackTypingStrategy::LocalAgreement;
@@ -2422,7 +2407,7 @@ impl PipelineHandle {
                         if let Ok(mut st) = handle.inner.state.lock() {
                             st.clause_start_sample = scanned;
                         }
-                        handle.reset_online_stream(&mut stream);
+                        stream.reset();
                         prosody_tracker.reset();
                         current_hypothesis.clear();
                         last_partial.clear();
@@ -3834,6 +3819,26 @@ impl PipelineHandle {
         engine
             .transcribe(samples, audio::TARGET_SAMPLE_RATE)
             .map_err(|err| err.to_string())
+    }
+}
+
+/// Silence threshold before committing a >20s Two-Tier turn split, extended on incomplete clauses.
+pub(crate) fn clausal_turn_pause_threshold(incomplete_boundary: bool) -> Duration {
+    let extra_ms = if incomplete_boundary { 400 } else { 0 };
+    Duration::from_millis(crate::vad::TURN_PAUSE_THRESHOLD_MS + extra_ms)
+}
+
+/// Whether single-pass streaming (no Tier-2) should flush and commit the current hypothesis now.
+pub(crate) fn single_pass_pause_ready(
+    incomplete_boundary: bool,
+    is_endpoint: bool,
+    silence_dur: Duration,
+    pause_threshold: Duration,
+) -> bool {
+    if incomplete_boundary {
+        silence_dur >= pause_threshold.max(Duration::from_millis(700))
+    } else {
+        is_endpoint || silence_dur >= pause_threshold
     }
 }
 
@@ -6863,13 +6868,14 @@ mod tests {
             }
         }
 
-        struct MockVad;
+        struct MockVad(Arc<std::sync::atomic::AtomicUsize>);
         impl VadBackend for MockVad {
             fn is_neural(&self) -> bool {
                 false
             }
-            fn extract_speech_pcm(&self, samples_16k: &[f32]) -> Option<Vec<f32>> {
-                Some(samples_16k.to_vec())
+            fn extract_speech_pcm(&self, _samples_16k: &[f32]) -> Option<Vec<f32>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(vec![0.25f32; 400])
             }
         }
 
@@ -6880,6 +6886,8 @@ mod tests {
             trie: std::sync::RwLock::new(None),
         });
         let offline: Arc<dyn OfflineAsrBackend> = Arc::new(MockOffline);
+        let vad_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let vad: Arc<dyn VadBackend> = Arc::new(MockVad(Arc::clone(&vad_calls)));
         let two_tier = TwoTierAsrEngine::from_engines(Arc::clone(&streaming), Arc::clone(&offline));
         let pipe = PipelineHandle::with_backends(
             cfg,
@@ -6887,10 +6895,11 @@ mod tests {
             Some(offline),
             Some(streaming),
             Some(two_tier),
-            Arc::new(MockVad),
+            Arc::clone(&vad),
             PathBuf::from(tmp.path()),
         );
 
+        assert!(!pipe.inner.vad.is_neural());
         assert_eq!(pipe.active_engine().unwrap(), "mock-offline-ort");
         assert!(pipe.has_tier2_path());
         pipe.set_online_context_trie(Arc::new(ContextBiasingTrie::new()));
@@ -6898,21 +6907,43 @@ mod tests {
         let mut session = pipe
             .create_online_stream()
             .expect("mock streaming session");
-        assert!(!pipe.online_stream_is_endpoint(&*session));
+        assert!(!session.is_endpoint());
         session.accept_waveform(16_000, &[0.1f32; 3200]);
-        assert_eq!(
-            pipe.decode_online_stream(&mut *session).as_deref(),
-            Some("streamed 3200")
-        );
-        assert!(pipe.online_stream_is_endpoint(&*session));
-        pipe.reset_online_stream(&mut *session);
-        assert!(!pipe.online_stream_is_endpoint(&*session));
+        assert_eq!(session.decode().as_deref(), Some("streamed 3200"));
+        assert!(session.is_endpoint());
+        session.reset();
+        assert!(!session.is_endpoint());
 
         let clause_out = pipe
-            .transcribe_clause_pcm(vec![0.1f32; 800])
+            .commit_clause_audio_gated(&[0.1f32; 800], 800, false, false)
             .await
-            .expect("mock tier2 clause");
-        assert_eq!(clause_out, "mock offline 800 hw=false");
+            .expect("vad-gated mock tier2 clause");
+        assert_eq!(vad_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(clause_out, "mock offline 400 hw=false");
+    }
+
+    #[test]
+    fn single_pass_and_two_tier_incomplete_clause_pause_thresholds() {
+        let base_single = Duration::from_millis(350);
+        // Complete clause commits on endpoint OR base 350ms pause.
+        assert!(single_pass_pause_ready(false, true, Duration::from_millis(100), base_single));
+        assert!(single_pass_pause_ready(false, false, Duration::from_millis(350), base_single));
+        assert!(!single_pass_pause_ready(false, false, Duration::from_millis(349), base_single));
+
+        // Incomplete clause suppresses early endpoint/350ms commit until >= 700ms.
+        assert!(!single_pass_pause_ready(true, true, Duration::from_millis(500), base_single));
+        assert!(!single_pass_pause_ready(true, false, Duration::from_millis(699), base_single));
+        assert!(single_pass_pause_ready(true, false, Duration::from_millis(700), base_single));
+
+        // Two-tier >20s turn split extends 700ms TURN_PAUSE_THRESHOLD_MS to 1100ms on incomplete clauses.
+        assert_eq!(
+            clausal_turn_pause_threshold(false),
+            Duration::from_millis(crate::vad::TURN_PAUSE_THRESHOLD_MS)
+        );
+        assert_eq!(
+            clausal_turn_pause_threshold(true),
+            Duration::from_millis(crate::vad::TURN_PAUSE_THRESHOLD_MS + 400)
+        );
     }
 }
 

@@ -41,9 +41,7 @@ pub fn apply_commands_replacements_then_vocabulary(
     replacements: &[Replacement],
     vocabulary: &[Replacement],
 ) -> String {
-    let after_commands = parse_events(raw);
-    let after_replacements = replace_words(after_commands, replacements);
-    render(&replace_words(after_replacements, vocabulary))
+    apply_commands_replacements_vocab_and_itn(raw, replacements, vocabulary, false)
 }
 
 /// Commands, then replacements, then vocabulary, then deterministic ITN on unprotected word spans.
@@ -601,12 +599,16 @@ fn parse_events(raw: &str) -> Vec<Event> {
                 i += 1 + width;
                 continue;
             }
-            if crate::itn::is_literal_number_start(tokens[i + 1]) {
+            if crate::itn::is_literal_number_phrase_start(&tokens, i + 1) {
+                let starts_with_month = crate::itn::is_month_word(tokens[i + 1]);
                 let mut j = i + 1;
                 while j < tokens.len()
                     && command_at(&tokens, j).is_none()
                     && case_style_at(&tokens, j).is_none()
-                    && crate::itn::is_literal_number_continuation(tokens[j])
+                    && (crate::itn::is_literal_number_continuation(tokens[j])
+                        || (starts_with_month
+                            && (j == i + 1
+                                || (j == i + 2 && tokens[j].eq_ignore_ascii_case("the")))))
                 {
                     let tok = tokens[j];
                     events.push(Event::Literal(tok.to_string()));
@@ -1376,6 +1378,15 @@ mod tests {
                 true,
             ),
             "twenty five\n30"
+        );
+        assert_eq!(
+            apply_commands_replacements_vocab_and_itn(
+                "literal march third and literal may the first",
+                &[],
+                &[],
+                true,
+            ),
+            "march third and may the first"
         );
 
         // Code mode skips ITN cleanly; case phrases stay untouched even when ITN is enabled
